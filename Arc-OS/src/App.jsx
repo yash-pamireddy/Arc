@@ -6,7 +6,7 @@ export default function App() {
   // Auth state
   const [session, setSession] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [authMode, setAuthMode] = useState("login"); // "login" | "signup"
+  const [authMode, setAuthMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
@@ -34,14 +34,19 @@ export default function App() {
     gpu: { name: "Detecting GPU…", util: 0, memUsed: 0, memTotal: 1, temp: 0 },
   });
 
+  // Shell state
   const [cmd, setCmd] = useState("");
   const [termOut, setTermOut] = useState(
     "Arc OS Sandboxed Shell (/)\nConnected via Supabase Realtime."
   );
+
+  // Files & Editor state
   const [path, setPath] = useState("/");
   const [parentPath, setParentPath] = useState("/");
   const [files, setFiles] = useState([]);
-  const [pcText, setPcText] = useState("");
+  const [newEntryName, setNewEntryName] = useState("");
+  const [editingFile, setEditingFile] = useState(null); // { path, content }
+  const [fileStatus, setFileStatus] = useState("");
 
   const channelRef = useRef(null);
 
@@ -101,6 +106,15 @@ export default function App() {
         setPath(payload.path);
         setParentPath(payload.parent);
         setFiles(payload.items || []);
+      }
+      if (payload.type === "file_content") {
+        setEditingFile({ path: payload.path, content: payload.content || "" });
+        setFileStatus("");
+      }
+      if (payload.type === "file_saved") {
+        setPath(payload.path ? payload.path.split("/").slice(0, -1).join("/") || "/" : path);
+        setFiles(payload.items || []);
+        setFileStatus("Saved");
       }
     });
 
@@ -188,6 +202,7 @@ export default function App() {
     setActiveDeviceId("");
     setActiveRoom(null);
     setOnline(false);
+    setEditingFile(null);
     localStorage.removeItem("arc_device_id");
   };
 
@@ -198,7 +213,36 @@ export default function App() {
 
   const openFiles = (target = "/") => {
     setTab("files");
+    setEditingFile(null);
+    setFileStatus("");
     send({ type: "list_files", path: target });
+  };
+
+  const createFolder = () => {
+    const name = newEntryName.trim();
+    if (!name) return;
+    send({ type: "create_folder", path, name });
+    setNewEntryName("");
+  };
+
+  const createFile = () => {
+    const name = newEntryName.trim();
+    if (!name) return;
+    const fullPath = path === "/" ? `/${name}` : `${path}/${name}`;
+    setNewEntryName("");
+    setEditingFile({ path: fullPath, content: "" });
+    setFileStatus("New file (unsaved)");
+  };
+
+  const saveFile = () => {
+    if (!editingFile) return;
+    send({ type: "write_file", path: editingFile.path, content: editingFile.content });
+    setFileStatus("Saving…");
+  };
+
+  const deleteEntry = (name) => {
+    const fullPath = path === "/" ? `/${name}` : `${path}/${name}`;
+    send({ type: "delete_entry", path: fullPath });
   };
 
   const runCmd = () => {
@@ -407,7 +451,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="app-grid">
+            <div className="app-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
               <button className="app-icon shell" onClick={() => setTab("shell")}>
                 <span>&gt;_</span>Shell
               </button>
@@ -416,9 +460,6 @@ export default function App() {
               </button>
               <button className="app-icon gpu" onClick={() => setTab("gpu")}>
                 <span>⚡</span>GPU
-              </button>
-              <button className="app-icon ctrl" onClick={() => setTab("ctrl")}>
-                <span>🖱️</span>Bridge
               </button>
             </div>
           </section>
@@ -451,30 +492,101 @@ export default function App() {
               <h2>Files</h2>
               <button onClick={() => setTab("home")}>Home</button>
             </div>
-            <div className="row">
-              <button className="primary" onClick={() => openFiles(parentPath)}>
-                ⬅ Up
-              </button>
-              <input readOnly value={path} />
-            </div>
-            <div className="card list">
-              {files.length === 0 ? (
-                <div className="muted">Empty folder</div>
-              ) : (
-                files.map((f) => (
-                  <div
-                    key={f.name}
-                    className="file-item"
-                    onClick={() =>
-                      f.isDir &&
-                      openFiles(path === "/" ? `/${f.name}` : `${path}/${f.name}`)
-                    }
-                  >
-                    {f.isDir ? "📁" : "📄"} {f.name}
-                  </div>
-                ))
-              )}
-            </div>
+
+            {editingFile ? (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1 }}>
+                <div className="row" style={{ alignItems: "center" }}>
+                  <button className="mini-btn" onClick={() => openFiles(path)}>
+                    ⬅ Back
+                  </button>
+                  <span style={{ fontSize: 13, fontWeight: 600, flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {editingFile.path}
+                  </span>
+                  {fileStatus && <span className="sub" style={{ margin: 0 }}>{fileStatus}</span>}
+                  <button className="primary" onClick={saveFile}>
+                    Save
+                  </button>
+                </div>
+                <textarea
+                  value={editingFile.content}
+                  onChange={(e) =>
+                    setEditingFile((prev) => ({ ...prev, content: e.target.value }))
+                  }
+                  placeholder="Write file contents…"
+                  style={{
+                    flex: 1,
+                    width: "100%",
+                    minHeight: 260,
+                    background: "#f8fafc",
+                    border: "1px solid #cbd5e1",
+                    borderRadius: 12,
+                    padding: 12,
+                    fontFamily: "monospace",
+                    fontSize: 13,
+                    color: "#0f172a",
+                    resize: "none",
+                    outline: "none",
+                  }}
+                />
+              </div>
+            ) : (
+              <>
+                <div className="row">
+                  <button className="primary" onClick={() => openFiles(parentPath)}>
+                    ⬅ Up
+                  </button>
+                  <input readOnly value={path} />
+                </div>
+
+                <div className="row">
+                  <input
+                    value={newEntryName}
+                    onChange={(e) => setNewEntryName(e.target.value)}
+                    placeholder="New file or folder name…"
+                  />
+                  <button className="mini-btn" onClick={createFolder}>
+                    + Folder
+                  </button>
+                  <button className="primary" onClick={createFile}>
+                    + File
+                  </button>
+                </div>
+
+                <div className="card list">
+                  {files.length === 0 ? (
+                    <div className="muted">Empty folder</div>
+                  ) : (
+                    files.map((f) => (
+                      <div
+                        key={f.name}
+                        className="file-item"
+                        style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
+                      >
+                        <span
+                          style={{ flex: 1 }}
+                          onClick={() => {
+                            const fullPath = path === "/" ? `/${f.name}` : `${path}/${f.name}`;
+                            if (f.isDir) {
+                              openFiles(fullPath);
+                            } else {
+                              send({ type: "read_file", path: fullPath });
+                            }
+                          }}
+                        >
+                          {f.isDir ? "📁" : "📄"} {f.name}
+                        </span>
+                        <button
+                          className="mini-btn"
+                          onClick={() => deleteEntry(f.name)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
           </section>
         )}
 
@@ -516,49 +628,6 @@ export default function App() {
             </div>
           </section>
         )}
-
-        {tab === "ctrl" && (
-          <section className="screen">
-            <div className="app-head">
-              <h2>PC Bridge</h2>
-              <button onClick={() => setTab("home")}>Home</button>
-            </div>
-            <div className="card">
-              <div className="row">
-                <input
-                  value={pcText}
-                  onChange={(e) => setPcText(e.target.value)}
-                  placeholder="Type into focused PC app…"
-                />
-                <button
-                  className="primary"
-                  onClick={() => {
-                    if (pcText.trim()) {
-                      send({ type: "type_text", value: pcText });
-                      setPcText("");
-                    }
-                  }}
-                >
-                  Type
-                </button>
-              </div>
-              <div className="ctrl-grid">
-                <button
-                  className="ctrl-btn"
-                  onClick={() => send({ type: "mouse_click", button: "left" })}
-                >
-                  Left Click
-                </button>
-                <button
-                  className="ctrl-btn"
-                  onClick={() => send({ type: "mouse_click", button: "right" })}
-                >
-                  Right Click
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
       </main>
 
       <nav className="dock">
@@ -573,9 +642,6 @@ export default function App() {
         </button>
         <button className={tab === "gpu" ? "active" : ""} onClick={() => setTab("gpu")}>
           ⚡
-        </button>
-        <button className={tab === "ctrl" ? "active" : ""} onClick={() => setTab("ctrl")}>
-          🖱️
         </button>
       </nav>
     </div>
