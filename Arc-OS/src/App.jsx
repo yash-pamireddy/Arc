@@ -3,33 +3,52 @@ import { supabase } from "./supabase";
 import SystemCore from "./SystemCore";
 import "./App.css";
 
-export default function App() {
-  // Auth state
-  const [session, setSession] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [authMode, setAuthMode] = useState("login");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [authError, setAuthError] = useState("");
+function getOrCreateLocalDeviceId() {
+  let id = localStorage.getItem("arc_local_device_id");
+  if (!id) {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const seg = () =>
+      Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+    id = `ARC-${seg()}-${seg()}`;
+    localStorage.setItem("arc_local_device_id", id);
+  }
+  return id;
+}
 
-  // Rooms & Device Linking state
-  const [rooms, setRooms] = useState([]);
-  const [newRoomName, setNewRoomName] = useState("");
+export default function App() {
+  // Unique local Device ID (no email / password required)
+  const [localDeviceId] = useState(() => getOrCreateLocalDeviceId());
+  const [deviceLabel, setDeviceLabel] = useState(
+    () => localStorage.getItem("arc_device_label") || "My Device"
+  );
+
+  // Saved / Linked Rooms & Active Host
+  const [rooms, setRooms] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("arc_saved_rooms") || "[]");
+    } catch {
+      return [];
+    }
+  });
   const [activeRoom, setActiveRoom] = useState(null);
   const [activeDeviceId, setActiveDeviceId] = useState(
-    () => localStorage.getItem("arc_device_id") || ""
+    () => localStorage.getItem("arc_active_host_id") || ""
   );
-  // Keyed by room.id so typing in one room doesn't mirror into others
-  const [linkInputs, setLinkInputs] = useState({});
-  const [roomError, setRoomError] = useState("");
+
+  // Setup inputs
+  const [setupMode, setSetupMode] = useState("join"); // "join" | "create"
+  const [newRoomName, setNewRoomName] = useState("");
+  const [joinDeviceInput, setJoinDeviceInput] = useState("");
+  const [joinLabelInput, setJoinLabelInput] = useState("Karl");
+  const [setupError, setSetupError] = useState("");
 
   // OS state
   const [tab, setTab] = useState("home");
   const [online, setOnline] = useState(false);
   const [telemetry, setTelemetry] = useState({
     time: "--:--",
-    date: "Connecting to Arc Host…",
-    hostname: "Arc",
+    date: "Waiting for host…",
+    hostname: "Arc Host",
     deviceId: "",
     deviceModel: "",
     motherboard: "",
@@ -51,7 +70,7 @@ export default function App() {
   // Shell state
   const [cmd, setCmd] = useState("");
   const [termOut, setTermOut] = useState(
-    "Arc OS Sandboxed Shell (/)\nConnected via Supabase Realtime."
+    "Arc OS Shell (/)\nConnected via Realtime Channel."
   );
 
   // Files & Editor state
@@ -59,56 +78,23 @@ export default function App() {
   const [parentPath, setParentPath] = useState("/");
   const [files, setFiles] = useState([]);
   const [newEntryName, setNewEntryName] = useState("");
-  const [editingFile, setEditingFile] = useState(null); // { path, content }
+  const [editingFile, setEditingFile] = useState(null);
   const [fileStatus, setFileStatus] = useState("");
 
   const channelRef = useRef(null);
 
-  // 1. Track Supabase Auth session
+  // Persist saved rooms locally
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setAuthLoading(false);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
-  // 2. Load user's rooms & linked devices
-  const loadRooms = async () => {
-    setRoomError("");
-    const { data, error } = await supabase
-      .from("rooms")
-      .select("id, room_code, name, room_devices(id, device_id, label)")
-      .order("created_at", { ascending: false });
-
-    if (error) {
-      setRoomError(error.message);
-    } else if (data) {
-      setRooms(data);
-      // Restore activeRoom name after page reload
-      if (activeDeviceId) {
-        const matched = data.find((r) =>
-          (r.room_devices || []).some((d) => d.device_id === activeDeviceId)
-        );
-        if (matched) setActiveRoom(matched);
-      }
-    }
-  };
+    localStorage.setItem("arc_saved_rooms", JSON.stringify(rooms));
+  }, [rooms]);
 
   useEffect(() => {
-    if (session) loadRooms();
-  }, [session]);
+    localStorage.setItem("arc_device_label", deviceLabel);
+  }, [deviceLabel]);
 
-  // 3. Connect to the active Device ID's Realtime channel
+  // Connect to the active Host Device ID's Realtime channel
   useEffect(() => {
-    if (!session || !activeDeviceId) return;
+    if (!activeDeviceId) return;
 
     setOnline(false);
     const channelName = `arc-dev-${activeDeviceId.toLowerCase()}`;
@@ -155,89 +141,68 @@ export default function App() {
       channelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [session, activeDeviceId]);
+  }, [activeDeviceId]);
 
-  // Auth handlers
-  const handleAuth = async (e) => {
+  // Quick Create Room (uses local Device ID as default host)
+  const createRoom = (e) => {
     e.preventDefault();
-    setAuthError("");
-    const fn =
-      authMode === "login"
-        ? supabase.auth.signInWithPassword({ email, password })
-        : supabase.auth.signUp({ email, password });
-
-    const { data, error } = await fn;
-    if (error) {
-      setAuthError(error.message);
-    } else if (authMode === "signup" && !data?.session) {
-      setAuthError("Account created. Check your email to confirm your account.");
-    }
-  };
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    setActiveDeviceId("");
-    setActiveRoom(null);
-    setRooms([]);
-    setLinkInputs({});
-    localStorage.removeItem("arc_device_id");
-  };
-
-  // Room & Device handlers
-  const getRoomInput = (roomId) =>
-    linkInputs[roomId] || { deviceId: "", label: "Karl" };
-
-  const updateRoomInput = (roomId, field, value) => {
-    setLinkInputs((prev) => ({
-      ...prev,
-      [roomId]: { ...getRoomInput(roomId), [field]: value },
-    }));
-  };
-
-  const createRoom = async () => {
-    setRoomError("");
-    const code = "room-" + Math.random().toString(36).slice(2, 8);
+    setSetupError("");
+    const code = "room-" + Math.random().toString(36).slice(2, 6);
     const name = newRoomName.trim() || "My Workspace";
+    const hostId = (joinDeviceInput.trim() || localDeviceId).toUpperCase();
 
-    const { data, error } = await supabase
-      .from("rooms")
-      .insert({ room_code: code, name, owner_id: session.user.id })
-      .select("id, room_code, name, room_devices(id, device_id, label)")
-      .single();
+    const newRoom = {
+      id: code,
+      room_code: code,
+      name,
+      device_id: hostId,
+      label: deviceLabel.trim() || "Host PC",
+    };
 
-    if (error) {
-      setRoomError(error.message);
-      return;
-    }
-    setRooms((prev) => [data, ...prev]);
+    setRooms((prev) => [newRoom, ...prev.filter((r) => r.device_id !== hostId)]);
     setNewRoomName("");
+    setJoinDeviceInput("");
+    localStorage.setItem("arc_active_host_id", hostId);
+    setActiveRoom(newRoom);
+    setActiveDeviceId(hostId);
+    setTab("home");
   };
 
-  const linkDeviceToRoom = async (room) => {
-    setRoomError("");
-    const input = getRoomInput(room.id);
-    const cleanId = input.deviceId.trim().toUpperCase();
-    if (!cleanId) return;
-
-    const { error } = await supabase.from("room_devices").insert({
-      room_id: room.id,
-      device_id: cleanId,
-      label: input.label.trim() || "Host PC",
-    });
-
-    if (error) {
-      setRoomError(error.message);
+  // Quick Join Host by Device ID
+  const joinHost = (e) => {
+    e.preventDefault();
+    setSetupError("");
+    const cleanId = joinDeviceInput.trim().toUpperCase();
+    if (!cleanId) {
+      setSetupError("Enter a Device ID like ARC-969F-72D5");
       return;
     }
-    setLinkInputs((prev) => ({
-      ...prev,
-      [room.id]: { deviceId: "", label: "Karl" },
-    }));
-    await loadRooms();
-    localStorage.setItem("arc_device_id", cleanId);
+
+    const entry = {
+      id: cleanId,
+      room_code: cleanId.toLowerCase(),
+      name: joinLabelInput.trim() || "Host PC",
+      device_id: cleanId,
+      label: joinLabelInput.trim() || "Host PC",
+    };
+
+    setRooms((prev) => [entry, ...prev.filter((r) => r.device_id !== cleanId)]);
+    setJoinDeviceInput("");
+    localStorage.setItem("arc_active_host_id", cleanId);
+    setActiveRoom(entry);
     setActiveDeviceId(cleanId);
-    setActiveRoom(room);
     setTab("home");
+  };
+
+  const openSavedRoom = (r) => {
+    localStorage.setItem("arc_active_host_id", r.device_id);
+    setActiveRoom(r);
+    setActiveDeviceId(r.device_id);
+    setTab("home");
+  };
+
+  const removeRoom = (deviceId) => {
+    setRooms((prev) => prev.filter((r) => r.device_id !== deviceId));
   };
 
   const leaveDevice = () => {
@@ -245,7 +210,7 @@ export default function App() {
     setActiveRoom(null);
     setOnline(false);
     setEditingFile(null);
-    localStorage.removeItem("arc_device_id");
+    localStorage.removeItem("arc_active_host_id");
   };
 
   // OS command helpers
@@ -294,162 +259,125 @@ export default function App() {
     setCmd("");
   };
 
-  if (authLoading) {
-    return (
-      <div className="arc-shell center-screen">
-        <img src="/arc.svg" alt="Arc" width="48" height="48" />
-        <div className="sub">Loading Arc…</div>
-      </div>
-    );
-  }
-
-  // SCREEN 1: Login / Sign Up
-  if (!session) {
-    return (
-      <div className="arc-shell center-screen">
-        <form className="auth-card" onSubmit={handleAuth}>
-          <div className="auth-brand">
-            <img src="/arc.svg" alt="Arc" width="36" height="36" />
-            <h1>Arc</h1>
-            <p className="sub">Sign in to connect your devices</p>
-          </div>
-
-          <input
-            type="email"
-            placeholder="Email address"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-          <input
-            type="password"
-            placeholder="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
-
-          {authError && <div className="auth-error">{authError}</div>}
-
-          <button type="submit" className="primary full-btn">
-            {authMode === "login" ? "Sign In" : "Create Account"}
-          </button>
-
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => {
-              setAuthError("");
-              setAuthMode(authMode === "login" ? "signup" : "login");
-            }}
-          >
-            {authMode === "login"
-              ? "Need an account? Sign Up"
-              : "Already have an account? Sign In"}
-          </button>
-        </form>
-      </div>
-    );
-  }
-
-  // SCREEN 2: Rooms & Link Device ID
+  // SCREEN 1: OS Boot / Pair Device (No Email!)
   if (!activeDeviceId) {
     return (
-      <div className="arc-shell center-screen">
-        <div className="auth-card" style={{ maxWidth: 440 }}>
+      <div className="arc-shell os-setup-screen">
+        <div className="os-setup-card">
           <div className="auth-brand">
-            <img src="/arc.svg" alt="Arc" width="36" height="36" />
-            <h1>Your Rooms</h1>
-            <p className="sub">Create a room and link your laptop's Device ID</p>
+            <img src="/arc.svg" alt="Arc" width="42" height="42" />
+            <h1>Arc OS</h1>
+            <p className="sub">Instant device pairing • No account needed</p>
           </div>
 
-          <div className="row">
-            <input
-              value={newRoomName}
-              onChange={(e) => setNewRoomName(e.target.value)}
-              placeholder="Room name (e.g. Home Setup)"
-            />
-            <button className="primary" onClick={createRoom}>
-              + Create
+          <div className="device-id-chip">
+            <span className="chip-label">THIS DEVICE ID</span>
+            <span className="chip-value">{localDeviceId}</span>
+          </div>
+
+          <div className="mode-switch">
+            <button
+              type="button"
+              className={setupMode === "join" ? "active" : ""}
+              onClick={() => {
+                setSetupError("");
+                setSetupMode("join");
+              }}
+            >
+              Join Device
+            </button>
+            <button
+              type="button"
+              className={setupMode === "create" ? "active" : ""}
+              onClick={() => {
+                setSetupError("");
+                setSetupMode("create");
+              }}
+            >
+              Create Room
             </button>
           </div>
 
-          {roomError && <div className="auth-error">{roomError}</div>}
+          {setupMode === "join" ? (
+            <form onSubmit={joinHost} className="os-form">
+              <input
+                value={joinDeviceInput}
+                onChange={(e) => setJoinDeviceInput(e.target.value)}
+                placeholder="Host Device ID (e.g. ARC-969F-72D5)"
+              />
+              <input
+                value={joinLabelInput}
+                onChange={(e) => setJoinLabelInput(e.target.value)}
+                placeholder="Label (e.g. Karl)"
+              />
+              {setupError && <div className="auth-error">{setupError}</div>}
+              <button type="submit" className="primary full-btn">
+                Connect Now &rarr;
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={createRoom} className="os-form">
+              <input
+                value={newRoomName}
+                onChange={(e) => setNewRoomName(e.target.value)}
+                placeholder="Workspace name (e.g. Home Setup)"
+              />
+              <input
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+                placeholder="Device name"
+              />
+              <input
+                value={joinDeviceInput}
+                onChange={(e) => setJoinDeviceInput(e.target.value)}
+                placeholder={`Host ID (optional, defaults to ${localDeviceId})`}
+              />
+              {setupError && <div className="auth-error">{setupError}</div>}
+              <button type="submit" className="primary full-btn">
+                Launch Workspace &rarr;
+              </button>
+            </form>
+          )}
 
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-              maxHeight: 300,
-              overflowY: "auto",
-            }}
-          >
-            {rooms.length === 0 ? (
-              <div className="muted" style={{ textAlign: "center" }}>
-                No rooms yet. Create one above.
+          {rooms.length > 0 && (
+            <div className="saved-devices">
+              <div className="chip-label" style={{ marginBottom: 6 }}>
+                SAVED DEVICES
               </div>
-            ) : (
-              rooms.map((r) => {
-                const input = getRoomInput(r.id);
-                return (
-                  <div key={r.id} className="card" style={{ padding: 12 }}>
-                    <div style={{ fontWeight: 700, marginBottom: 8 }}>
-                      {r.name} <span className="sub">({r.room_code})</span>
-                    </div>
-
-                    {(r.room_devices || []).map((d) => (
-                      <button
-                        key={d.id}
-                        className="ctrl-btn full-btn"
-                        style={{ marginBottom: 6, padding: 10, textAlign: "left" }}
-                        onClick={() => {
-                          localStorage.setItem("arc_device_id", d.device_id);
-                          setActiveDeviceId(d.device_id);
-                          setActiveRoom(r);
-                          setTab("home");
-                        }}
-                      >
-                        💻 {d.label} — <span className="sub">{d.device_id}</span>
-                      </button>
-                    ))}
-
-                    <div className="row" style={{ marginTop: 6 }}>
-                      <input
-                        value={input.deviceId}
-                        onChange={(e) => updateRoomInput(r.id, "deviceId", e.target.value)}
-                        placeholder="ARC-XXXX-XXXX"
-                      />
-                      <input
-                        value={input.label}
-                        onChange={(e) => updateRoomInput(r.id, "label", e.target.value)}
-                        placeholder="Label"
-                        style={{ maxWidth: 96 }}
-                      />
-                      <button className="primary" onClick={() => linkDeviceToRoom(r)}>
-                        Link
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          <button type="button" className="link-btn" onClick={handleLogout}>
-            Sign Out ({session.user.email})
-          </button>
+              {rooms.map((r) => (
+                <div key={r.device_id} className="saved-row">
+                  <button
+                    type="button"
+                    className="saved-btn"
+                    onClick={() => openSavedRoom(r)}
+                  >
+                    <span>💻 {r.name}</span>
+                    <span className="sub" style={{ margin: 0 }}>
+                      {r.device_id}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => removeRoom(r.device_id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
   }
 
-  // SCREEN 3: Main Arc OS Dashboard
+  // SCREEN 2: Arc OS Desktop / Mobile Shell
   return (
-    <div className="arc-shell">
+    <div className="arc-shell os-desktop">
       <header className="status-bar">
         <span className="brand-pill">
-          <img src="/arc.svg" alt="Arc" width="18" height="18" />
+          <img src="/arc.svg" alt="Arc" width="16" height="16" />
           {telemetry.time.slice(0, 5)} • {telemetry.hostname}
         </span>
         <div className="status-actions">
@@ -457,7 +385,7 @@ export default function App() {
             {online ? `RAM ${telemetry.ramPct}%` : "WAITING"}
           </span>
           <button className="mini-btn" onClick={leaveDevice}>
-            Rooms
+            Devices
           </button>
         </div>
       </header>
@@ -577,13 +505,13 @@ export default function App() {
                     flex: 1,
                     width: "100%",
                     minHeight: 260,
-                    background: "#f8fafc",
-                    border: "1px solid #cbd5e1",
+                    background: "rgba(15,23,42,0.7)",
+                    border: "1px solid rgba(148,163,184,0.2)",
                     borderRadius: 12,
                     padding: 12,
                     fontFamily: "monospace",
                     fontSize: 13,
-                    color: "#0f172a",
+                    color: "#f8fafc",
                     resize: "none",
                     outline: "none",
                   }}
