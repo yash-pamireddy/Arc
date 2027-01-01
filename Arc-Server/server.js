@@ -57,6 +57,16 @@ const channel = supabase.channel(CHANNEL_NAME, {
 });
 
 let telemetryTimer = null;
+let staticHardwareCache = null;
+
+function execAsync(cmd, timeout = 3000) {
+  return new Promise((resolve) => {
+    exec(cmd, { timeout, maxBuffer: 1024 * 512 }, (err, stdout) => {
+      if (err) return resolve("");
+      resolve(String(stdout || "").trim());
+    });
+  });
+}
 
 function toVirtualPath(realPath) {
   const rel = path.relative(OS_ROOT, realPath).replace(/\\/g, "/");
@@ -91,43 +101,182 @@ function listDir(virtualPath) {
   }
 }
 
-function getGpuStats() {
-  return new Promise((resolve) => {
-    exec(
-      "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
-      { timeout: 1500 },
-      (err, stdout) => {
-        if (err || !stdout.trim()) {
-          return resolve({ name: "GPU unavailable", util: 0, memUsed: 0, memTotal: 1, temp: 0 });
+// Fetch static hardware names once (CPU, GPUs, Device Model, Motherboard, OS, Storage)
+async function getStaticHardware() {
+  if (staticHardwareCache) return staticHardwareCache;
+
+  const cpus = os.cpus();
+  const fallbackCpuName = cpus[0]?.model?.trim() || "Unknown CPU";
+  let cpuName = fallbackCpuName;
+  let cpuCores = cpus.length;
+  let cpuThreads = cpus.length;
+  let deviceModel = os.hostname();
+  let motherboard = "Unknown";
+  let osName = `${os.type()} ${os.release()}`;
+  let allGpus = [];
+
+  if (process.platform === "win32") {
+    const psScript = `
+      $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors
+      $cs = Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model
+      $bb = Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer, Product
+      $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+      $gpus = Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM
+      @{
+        cpuName = $cpu.Name
+        cpuCores = $cpu.NumberOfCores
+        cpuThreads = $cpu.NumberOfLogicalProcessors
+        manufacturer = $cs.Manufacturer
+        model = $cs.Model
+        boardMfg = $bb.Manufacturer
+        boardProduct = $bb.Product
+        osCaption = $os.Caption
+        osVersion = $os.Version
+        gpus = @($gpus | ForEach-Object { @{ name = $_.Name; vramMB = [math]::Round($_.AdapterRAM / 1MB) } })
+      } | ConvertTo-Json -Compress -Depth 3
+    `.replace(/\r?\n/g, " ");
+
+    const raw = await execAsync(`powershell -NoProfile -Command "${psScript}"`, 5000);
+    if (raw) {
+      try {
+        const info = JSON.parse(raw);
+        if (info.cpuName) cpuName = String(info.cpuName).trim();
+        if (info.cpuCores) cpuCores = Number(info.cpuCores);
+        if (info.cpuThreads) cpuThreads = Number(info.cpuThreads);
+        deviceModel = [info.manufacturer, info.model].filter(Boolean).join(" ").trim() || deviceModel;
+        motherboard = [info.boardMfg, info.boardProduct].filter(Boolean).join(" ").trim() || motherboard;
+        osName = [info.osCaption, info.osVersion].filter(Boolean).join(" ").trim() || osName;
+        if (Array.isArray(info.gpus)) {
+          allGpus = info.gpus
+            .filter((g) => g && g.name)
+            .map((g) => ({ name: String(g.name).trim(), vramMB: Number(g.vramMB) || 0 }));
         }
-        const [name, util, memUsed, memTotal, temp] = stdout
-          .trim()
-          .split(",")
-          .map((s) => s.trim());
-        resolve({
-          name,
-          util: Number(util) || 0,
-          memUsed: Number(memUsed) || 0,
-          memTotal: Math.max(Number(memTotal) || 1, 1),
-          temp: Number(temp) || 0,
-        });
+      } catch {
+        // keep fallbacks
       }
+    }
+  }
+
+  staticHardwareCache = {
+    hostname: os.hostname(),
+    deviceModel,
+    motherboard,
+    osName,
+    arch: os.arch(),
+    cpuName,
+    cpuCores,
+    cpuThreads,
+    allGpus,
+  };
+
+  return staticHardwareCache;
+}
+
+// Fast live GPU stats via nvidia-smi
+async function getGpuStats(fallbackGpus = []) {
+  const stdout = await execAsync(
+    "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
+    1500
+  );
+  if (!stdout) {
+    const fallback = fallbackGpus[0];
+    return {
+      name: fallback?.name || "GPU unavailable",
+      util: 0,
+      memUsed: 0,
+      memTotal: Math.max(fallback?.vramMB || 1, 1),
+      temp: 0,
+    };
+  }
+  const [name, util, memUsed, memTotal, temp] = stdout
+    .split("\n")[0]
+    .trim()
+    .split(",")
+    .map((s) => s.trim());
+  return {
+    name,
+    util: Number(util) || 0,
+    memUsed: Number(memUsed) || 0,
+    memTotal: Math.max(Number(memTotal) || 1, 1),
+    temp: Number(temp) || 0,
+  };
+}
+
+// Fast CPU usage delta calculation
+let lastCpuTimes = os.cpus().map((c) => c.times);
+function getCpuUsagePct() {
+  const current = os.cpus().map((c) => c.times);
+  let idleDiff = 0;
+  let totalDiff = 0;
+  for (let i = 0; i < current.length; i++) {
+    const prev = lastCpuTimes[i] || current[i];
+    const curr = current[i];
+    const prevTotal = prev.user + prev.nice + prev.sys + prev.idle + prev.irq;
+    const currTotal = curr.user + curr.nice + curr.sys + curr.idle + curr.irq;
+    idleDiff += curr.idle - prev.idle;
+    totalDiff += currTotal - prevTotal;
+  }
+  lastCpuTimes = current;
+  if (totalDiff <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round(((totalDiff - idleDiff) / totalDiff) * 100)));
+}
+
+// Optional disk usage for C: (Windows) or /
+let diskCache = null;
+let diskLastChecked = 0;
+async function getMainDisk() {
+  const now = Date.now();
+  if (diskCache && now - diskLastChecked < 30000) return diskCache;
+  diskLastChecked = now;
+
+  if (process.platform === "win32") {
+    const raw = await execAsync(
+      `powershell -NoProfile -Command "$d=Get-PSDrive C; @{used=[math]::Round($d.Used/1GB);free=[math]::Round($d.Free/1GB);total=[math]::Round(($d.Used+$d.Free)/1GB)} | ConvertTo-Json -Compress"`,
+      2500
     );
-  });
+    if (raw) {
+      try {
+        const d = JSON.parse(raw);
+        diskCache = {
+          mount: "C:\\",
+          usedGB: d.used || 0,
+          totalGB: d.total || 0,
+          pct: d.total > 0 ? Math.round((d.used / d.total) * 100) : 0,
+        };
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return diskCache;
 }
 
 async function buildTelemetry() {
-  const gpu = await getGpuStats();
+  const hw = await getStaticHardware();
+  const [gpu, disk] = await Promise.all([getGpuStats(hw.allGpus), getMainDisk()]);
   const totalMem = os.totalmem();
   const usedMem = totalMem - os.freemem();
+
   return {
     type: "telemetry",
     deviceId: DEVICE_ID,
     time: new Date().toLocaleTimeString([], { hour12: false }),
     date: new Date().toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }),
-    hostname: os.hostname(),
-    cpuCores: os.cpus().length,
+    hostname: hw.hostname,
+    deviceModel: hw.deviceModel,
+    motherboard: hw.motherboard,
+    osName: hw.osName,
+    arch: hw.arch,
+    uptimeSec: Math.floor(os.uptime()),
+    cpuName: hw.cpuName,
+    cpuCores: hw.cpuCores,
+    cpuThreads: hw.cpuThreads,
+    cpuPct: getCpuUsagePct(),
+    ramUsedGB: +(usedMem / 1024 ** 3).toFixed(1),
+    ramTotalGB: +(totalMem / 1024 ** 3).toFixed(1),
     ramPct: Math.round((usedMem / totalMem) * 100),
+    disk,
+    gpus: hw.allGpus,
     gpu,
   };
 }
@@ -234,15 +383,19 @@ function stopTelemetryLoop() {
   }
 }
 
-channel.subscribe((status) => {
+channel.subscribe(async (status) => {
   console.log(`[Arc Server] Supabase status: ${status}`);
   if (status === "SUBSCRIBED") {
+    const hw = await getStaticHardware();
     console.log("========================================");
     console.log(`  [Arc Server] ONLINE (Sandbox Mode)`);
-    console.log(`  Hostname  : ${os.hostname()}`);
-    console.log(`  Device ID : ${DEVICE_ID}`);
-    console.log(`  Channel   : ${CHANNEL_NAME}`);
-    console.log(`  Sandbox   : ${OS_ROOT}`);
+    console.log(`  Hostname    : ${hw.hostname}`);
+    console.log(`  Device      : ${hw.deviceModel}`);
+    console.log(`  CPU         : ${hw.cpuName} (${hw.cpuCores}C/${hw.cpuThreads}T)`);
+    console.log(`  OS          : ${hw.osName}`);
+    console.log(`  Device ID   : ${DEVICE_ID}`);
+    console.log(`  Channel     : ${CHANNEL_NAME}`);
+    console.log(`  Sandbox     : ${OS_ROOT}`);
     console.log("========================================");
     startTelemetryLoop();
   } else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT") {

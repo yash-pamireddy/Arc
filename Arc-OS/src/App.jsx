@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabase";
 import "./App.css";
 
+function formatUptime(sec = 0) {
+  const s = Number(sec) || 0;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
 export default function App() {
   // Auth state
   const [session, setSession] = useState(null);
@@ -30,7 +37,20 @@ export default function App() {
     date: "Connecting to Arc Host…",
     hostname: "Arc",
     deviceId: "",
+    deviceModel: "",
+    motherboard: "",
+    osName: "",
+    arch: "",
+    uptimeSec: 0,
+    cpuName: "Detecting CPU…",
+    cpuCores: 0,
+    cpuThreads: 0,
+    cpuPct: 0,
+    ramUsedGB: 0,
+    ramTotalGB: 0,
     ramPct: 0,
+    disk: null,
+    gpus: [],
     gpu: { name: "Detecting GPU…", util: 0, memUsed: 0, memTotal: 1, temp: 0 },
   });
 
@@ -99,7 +119,11 @@ export default function App() {
       if (!payload) return;
       if (payload.type === "telemetry") {
         setOnline(true);
-        setTelemetry(payload);
+        setTelemetry((prev) => ({
+          ...prev,
+          ...payload,
+          gpu: payload.gpu || prev.gpu,
+        }));
       }
       if (payload.type === "term_result") setTermOut(payload.output);
       if (payload.type === "files_result") {
@@ -252,7 +276,7 @@ export default function App() {
     setCmd("");
   };
 
-  const vramPct = telemetry.gpu.memTotal
+  const vramPct = telemetry.gpu?.memTotal
     ? Math.round((telemetry.gpu.memUsed / telemetry.gpu.memTotal) * 100)
     : 0;
 
@@ -434,19 +458,23 @@ export default function App() {
 
             <div className="widget-grid">
               <div className="widget" onClick={() => setTab("gpu")}>
-                <span className="w-label">RTX GPU</span>
-                <span className="w-val">{telemetry.gpu.util}%</span>
-                <span className="w-sub">{telemetry.gpu.temp}°C</span>
+                <span className="w-label">{telemetry.gpu?.name || "GPU"}</span>
+                <span className="w-val">{telemetry.gpu?.util ?? 0}%</span>
+                <span className="w-sub">{telemetry.gpu?.temp ?? 0}°C</span>
                 <div className="bar">
-                  <div className="fill" style={{ width: `${telemetry.gpu.util}%` }} />
+                  <div className="fill" style={{ width: `${telemetry.gpu?.util ?? 0}%` }} />
                 </div>
               </div>
               <div className="widget" onClick={() => setTab("gpu")}>
                 <span className="w-label">HOST RAM</span>
-                <span className="w-val">{telemetry.ramPct}%</span>
-                <span className="w-sub">{activeDeviceId}</span>
+                <span className="w-val">{telemetry.ramPct ?? 0}%</span>
+                <span className="w-sub">
+                  {telemetry.ramTotalGB
+                    ? `${telemetry.ramUsedGB} / ${telemetry.ramTotalGB} GB`
+                    : activeDeviceId}
+                </span>
                 <div className="bar">
-                  <div className="fill" style={{ width: `${telemetry.ramPct}%` }} />
+                  <div className="fill" style={{ width: `${telemetry.ramPct ?? 0}%` }} />
                 </div>
               </div>
             </div>
@@ -459,7 +487,7 @@ export default function App() {
                 <span>📁</span>Files
               </button>
               <button className="app-icon gpu" onClick={() => setTab("gpu")}>
-                <span>⚡</span>GPU
+                <span>⚡</span>System
               </button>
             </div>
           </section>
@@ -593,38 +621,96 @@ export default function App() {
         {tab === "gpu" && (
           <section className="screen">
             <div className="app-head">
-              <h2>GPU Core</h2>
+              <h2>System Core</h2>
               <button onClick={() => setTab("home")}>Home</button>
             </div>
             <div className="card">
-              <h3>{telemetry.gpu.name}</h3>
+              <h3 style={{ marginBottom: 4 }}>{telemetry.gpu?.name || "GPU unavailable"}</h3>
+              <div className="sub" style={{ marginBottom: 14 }}>
+                {telemetry.hostname}
+                {telemetry.deviceModel ? ` • ${telemetry.deviceModel}` : ""}
+                {telemetry.osName ? ` • ${telemetry.osName}` : ""}
+                {telemetry.arch ? ` (${telemetry.arch})` : ""}
+              </div>
+
               <div className="stat">
                 <span>GPU Usage</span>
-                <span>{telemetry.gpu.util}%</span>
+                <span>{telemetry.gpu?.util ?? 0}%</span>
               </div>
               <div className="bar">
-                <div className="fill" style={{ width: `${telemetry.gpu.util}%` }} />
+                <div className="fill" style={{ width: `${telemetry.gpu?.util ?? 0}%` }} />
               </div>
+
               <div className="stat">
                 <span>VRAM</span>
                 <span>
-                  {telemetry.gpu.memUsed} / {telemetry.gpu.memTotal} MB
+                  {telemetry.gpu?.memUsed ?? 0} / {telemetry.gpu?.memTotal ?? 0} MB
                 </span>
               </div>
               <div className="bar">
                 <div className="fill" style={{ width: `${vramPct}%` }} />
               </div>
+
               <div className="stat">
-                <span>Host RAM</span>
-                <span>{telemetry.ramPct}%</span>
+                <span>
+                  CPU{telemetry.cpuName ? ` — ${telemetry.cpuName}` : ""}
+                  {telemetry.cpuCores ? ` (${telemetry.cpuCores}C/${telemetry.cpuThreads || telemetry.cpuCores}T)` : ""}
+                </span>
+                <span>{telemetry.cpuPct ?? 0}%</span>
               </div>
               <div className="bar">
-                <div className="fill" style={{ width: `${telemetry.ramPct}%` }} />
+                <div className="fill" style={{ width: `${telemetry.cpuPct ?? 0}%` }} />
               </div>
+
+              <div className="stat">
+                <span>Host RAM</span>
+                <span>
+                  {telemetry.ramTotalGB
+                    ? `${telemetry.ramUsedGB} / ${telemetry.ramTotalGB} GB (${telemetry.ramPct}%)`
+                    : `${telemetry.ramPct ?? 0}%`}
+                </span>
+              </div>
+              <div className="bar">
+                <div className="fill" style={{ width: `${telemetry.ramPct ?? 0}%` }} />
+              </div>
+
+              {telemetry.disk && (
+                <>
+                  <div className="stat">
+                    <span>Storage ({telemetry.disk.mount})</span>
+                    <span>
+                      {telemetry.disk.usedGB} / {telemetry.disk.totalGB} GB ({telemetry.disk.pct}%)
+                    </span>
+                  </div>
+                  <div className="bar">
+                    <div className="fill" style={{ width: `${telemetry.disk.pct ?? 0}%` }} />
+                  </div>
+                </>
+              )}
+
               <div className="stat">
                 <span>GPU Temp</span>
-                <span>{telemetry.gpu.temp}°C</span>
+                <span>{telemetry.gpu?.temp ?? 0}°C</span>
               </div>
+
+              <div className="stat" style={{ marginTop: 8, opacity: 0.75, fontSize: 12 }}>
+                <span>Board: {telemetry.motherboard || "Unknown"}</span>
+                <span>Uptime: {formatUptime(telemetry.uptimeSec)}</span>
+              </div>
+
+              {Array.isArray(telemetry.gpus) && telemetry.gpus.length > 1 && (
+                <div style={{ marginTop: 14, paddingTop: 10, borderTop: "1px solid rgba(15,23,42,0.08)" }}>
+                  <div className="w-label" style={{ marginBottom: 6 }}>
+                    ALL DETECTED GPUs
+                  </div>
+                  {telemetry.gpus.map((g, idx) => (
+                    <div key={idx} className="stat" style={{ fontSize: 12, marginBottom: 2 }}>
+                      <span>{g.name}</span>
+                      <span>{g.vramMB ? `${g.vramMB} MB` : "Shared"}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
         )}
