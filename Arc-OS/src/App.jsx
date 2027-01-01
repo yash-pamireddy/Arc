@@ -1,13 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabase";
+import SystemCore from "./SystemCore";
 import "./App.css";
-
-function formatUptime(sec = 0) {
-  const s = Number(sec) || 0;
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  return h > 0 ? `${h}h ${m}m` : `${m}m`;
-}
 
 export default function App() {
   // Auth state
@@ -25,8 +19,8 @@ export default function App() {
   const [activeDeviceId, setActiveDeviceId] = useState(
     () => localStorage.getItem("arc_device_id") || ""
   );
-  const [linkDeviceInput, setLinkDeviceInput] = useState("");
-  const [linkLabelInput, setLinkLabelInput] = useState("Karl");
+  // Keyed by room.id so typing in one room doesn't mirror into others
+  const [linkInputs, setLinkInputs] = useState({});
   const [roomError, setRoomError] = useState("");
 
   // OS state
@@ -98,6 +92,13 @@ export default function App() {
       setRoomError(error.message);
     } else if (data) {
       setRooms(data);
+      // Restore activeRoom name after page reload
+      if (activeDeviceId) {
+        const matched = data.find((r) =>
+          (r.room_devices || []).some((d) => d.device_id === activeDeviceId)
+        );
+        if (matched) setActiveRoom(matched);
+      }
     }
   };
 
@@ -136,7 +137,9 @@ export default function App() {
         setFileStatus("");
       }
       if (payload.type === "file_saved") {
-        setPath(payload.path ? payload.path.split("/").slice(0, -1).join("/") || "/" : path);
+        setPath(
+          payload.path ? payload.path.split("/").slice(0, -1).join("/") || "/" : path
+        );
         setFiles(payload.items || []);
         setFileStatus("Saved");
       }
@@ -163,10 +166,10 @@ export default function App() {
         ? supabase.auth.signInWithPassword({ email, password })
         : supabase.auth.signUp({ email, password });
 
-    const { error } = await fn;
+    const { data, error } = await fn;
     if (error) {
       setAuthError(error.message);
-    } else if (authMode === "signup") {
+    } else if (authMode === "signup" && !data?.session) {
       setAuthError("Account created. Check your email to confirm your account.");
     }
   };
@@ -176,10 +179,21 @@ export default function App() {
     setActiveDeviceId("");
     setActiveRoom(null);
     setRooms([]);
+    setLinkInputs({});
     localStorage.removeItem("arc_device_id");
   };
 
   // Room & Device handlers
+  const getRoomInput = (roomId) =>
+    linkInputs[roomId] || { deviceId: "", label: "Karl" };
+
+  const updateRoomInput = (roomId, field, value) => {
+    setLinkInputs((prev) => ({
+      ...prev,
+      [roomId]: { ...getRoomInput(roomId), [field]: value },
+    }));
+  };
+
   const createRoom = async () => {
     setRoomError("");
     const code = "room-" + Math.random().toString(36).slice(2, 8);
@@ -201,20 +215,24 @@ export default function App() {
 
   const linkDeviceToRoom = async (room) => {
     setRoomError("");
-    const cleanId = linkDeviceInput.trim().toUpperCase();
+    const input = getRoomInput(room.id);
+    const cleanId = input.deviceId.trim().toUpperCase();
     if (!cleanId) return;
 
     const { error } = await supabase.from("room_devices").insert({
       room_id: room.id,
       device_id: cleanId,
-      label: linkLabelInput.trim() || "Host PC",
+      label: input.label.trim() || "Host PC",
     });
 
     if (error) {
       setRoomError(error.message);
       return;
     }
-    setLinkDeviceInput("");
+    setLinkInputs((prev) => ({
+      ...prev,
+      [room.id]: { deviceId: "", label: "Karl" },
+    }));
     await loadRooms();
     localStorage.setItem("arc_device_id", cleanId);
     setActiveDeviceId(cleanId);
@@ -372,46 +390,49 @@ export default function App() {
                 No rooms yet. Create one above.
               </div>
             ) : (
-              rooms.map((r) => (
-                <div key={r.id} className="card" style={{ padding: 12 }}>
-                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
-                    {r.name} <span className="sub">({r.room_code})</span>
-                  </div>
+              rooms.map((r) => {
+                const input = getRoomInput(r.id);
+                return (
+                  <div key={r.id} className="card" style={{ padding: 12 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 8 }}>
+                      {r.name} <span className="sub">({r.room_code})</span>
+                    </div>
 
-                  {(r.room_devices || []).map((d) => (
-                    <button
-                      key={d.id}
-                      className="ctrl-btn full-btn"
-                      style={{ marginBottom: 6, padding: 10, textAlign: "left" }}
-                      onClick={() => {
-                        localStorage.setItem("arc_device_id", d.device_id);
-                        setActiveDeviceId(d.device_id);
-                        setActiveRoom(r);
-                        setTab("home");
-                      }}
-                    >
-                      💻 {d.label} — <span className="sub">{d.device_id}</span>
-                    </button>
-                  ))}
+                    {(r.room_devices || []).map((d) => (
+                      <button
+                        key={d.id}
+                        className="ctrl-btn full-btn"
+                        style={{ marginBottom: 6, padding: 10, textAlign: "left" }}
+                        onClick={() => {
+                          localStorage.setItem("arc_device_id", d.device_id);
+                          setActiveDeviceId(d.device_id);
+                          setActiveRoom(r);
+                          setTab("home");
+                        }}
+                      >
+                        💻 {d.label} — <span className="sub">{d.device_id}</span>
+                      </button>
+                    ))}
 
-                  <div className="row" style={{ marginTop: 6 }}>
-                    <input
-                      value={linkDeviceInput}
-                      onChange={(e) => setLinkDeviceInput(e.target.value)}
-                      placeholder="ARC-XXXX-XXXX"
-                    />
-                    <input
-                      value={linkLabelInput}
-                      onChange={(e) => setLinkLabelInput(e.target.value)}
-                      placeholder="Label"
-                      style={{ maxWidth: 96 }}
-                    />
-                    <button className="primary" onClick={() => linkDeviceToRoom(r)}>
-                      Link
-                    </button>
+                    <div className="row" style={{ marginTop: 6 }}>
+                      <input
+                        value={input.deviceId}
+                        onChange={(e) => updateRoomInput(r.id, "deviceId", e.target.value)}
+                        placeholder="ARC-XXXX-XXXX"
+                      />
+                      <input
+                        value={input.label}
+                        onChange={(e) => updateRoomInput(r.id, "label", e.target.value)}
+                        placeholder="Label"
+                        style={{ maxWidth: 96 }}
+                      />
+                      <button className="primary" onClick={() => linkDeviceToRoom(r)}>
+                        Link
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -518,15 +539,30 @@ export default function App() {
             </div>
 
             {editingFile ? (
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1 }}>
+              <div
+                className="card"
+                style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1 }}
+              >
                 <div className="row" style={{ alignItems: "center" }}>
                   <button className="mini-btn" onClick={() => openFiles(path)}>
                     ⬅ Back
                   </button>
-                  <span style={{ fontSize: 13, fontWeight: 600, flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                  <span
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      flex: 1,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
                     {editingFile.path}
                   </span>
-                  {fileStatus && <span className="sub" style={{ margin: 0 }}>{fileStatus}</span>}
+                  {fileStatus && (
+                    <span className="sub" style={{ margin: 0 }}>
+                      {fileStatus}
+                    </span>
+                  )}
                   <button className="primary" onClick={saveFile}>
                     Save
                   </button>
@@ -584,7 +620,11 @@ export default function App() {
                       <div
                         key={f.name}
                         className="file-item"
-                        style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
                       >
                         <span
                           style={{ flex: 1 }}
@@ -620,126 +660,7 @@ export default function App() {
               <h2>System Core</h2>
               <button onClick={() => setTab("home")}>Home</button>
             </div>
-            <div className="card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
-                <h3 style={{ marginBottom: 4 }}>{telemetry.deviceModel || telemetry.hostname}</h3>
-                <span className="sub" style={{ margin: 0 }}>{telemetry.arch}</span>
-              </div>
-              <div className="sub" style={{ marginBottom: 14 }}>
-                {telemetry.hostname}
-                {telemetry.osName ? ` • ${telemetry.osName}` : ""}
-              </div>
-
-              {/* ALL GPUs (Dedicated RTX + Integrated AMD/Intel) */}
-              {(Array.isArray(telemetry.gpus) && telemetry.gpus.length > 0
-                ? telemetry.gpus
-                : [telemetry.gpu]
-              ).map((g, idx) => {
-                const total = Number(g?.memTotal) || 0;
-                const used = Number(g?.memUsed) || 0;
-                const pct = total > 0 && g?.memUsed !== null ? Math.min(100, Math.round((used / total) * 100)) : 0;
-                return (
-                  <div
-                    key={idx}
-                    style={{
-                      padding: 12,
-                      borderRadius: 12,
-                      background: "rgba(15,23,42,0.03)",
-                      border: "1px solid rgba(15,23,42,0.06)",
-                      marginBottom: 12,
-                    }}
-                  >
-                    <div className="stat" style={{ marginBottom: 6 }}>
-                      <span style={{ fontWeight: 700, color: "#0f172a" }}>{g?.name || "Unknown GPU"}</span>
-                      <span className="sub" style={{ margin: 0 }}>
-                        {g?.type || "GPU"}
-                        {g?.temp !== null && g?.temp !== undefined ? ` • ${g.temp}°C` : ""}
-                      </span>
-                    </div>
-
-                    {g?.util !== null && g?.util !== undefined && (
-                      <>
-                        <div className="stat">
-                          <span>GPU Usage</span>
-                          <span>{g.util}%</span>
-                        </div>
-                        <div className="bar">
-                          <div className="fill" style={{ width: `${g.util}%` }} />
-                        </div>
-                      </>
-                    )}
-
-                    <div className="stat">
-                      <span>VRAM</span>
-                      <span>
-                        {g?.memUsed !== null && g?.memUsed !== undefined && total > 0
-                          ? `${used} / ${total} MB`
-                          : total > 0
-                          ? `${total} MB`
-                          : "Shared Memory"}
-                      </span>
-                    </div>
-                    {total > 0 && g?.memUsed !== null && g?.memUsed !== undefined && (
-                      <div className="bar">
-                        <div className="fill" style={{ width: `${pct}%` }} />
-                      </div>
-                    )}
-
-                    {g?.driver && (
-                      <div className="sub" style={{ marginTop: 6, marginBottom: 0, fontSize: 11 }}>
-                        Driver: {g.driver}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {/* CPU */}
-              <div className="stat">
-                <span>
-                  CPU{telemetry.cpuName ? ` — ${telemetry.cpuName}` : ""}
-                  {telemetry.cpuCores ? ` (${telemetry.cpuCores}C/${telemetry.cpuThreads || telemetry.cpuCores}T)` : ""}
-                </span>
-                <span>{telemetry.cpuPct ?? 0}%</span>
-              </div>
-              <div className="bar">
-                <div className="fill" style={{ width: `${telemetry.cpuPct ?? 0}%` }} />
-              </div>
-
-              {/* Host RAM */}
-              <div className="stat">
-                <span>Host RAM</span>
-                <span>
-                  {telemetry.ramTotalGB
-                    ? `${telemetry.ramUsedGB} / ${telemetry.ramTotalGB} GB (${telemetry.ramPct}%)`
-                    : `${telemetry.ramPct ?? 0}%`}
-                </span>
-              </div>
-              <div className="bar">
-                <div className="fill" style={{ width: `${telemetry.ramPct ?? 0}%` }} />
-              </div>
-
-              {/* Storage (C:\) */}
-              {telemetry.disk && (
-                <>
-                  <div className="stat">
-                    <span>Storage ({telemetry.disk.mount})</span>
-                    <span>
-                      {telemetry.disk.usedGB} / {telemetry.disk.totalGB} GB ({telemetry.disk.pct}%)
-                    </span>
-                  </div>
-                  <div className="bar">
-                    <div className="fill" style={{ width: `${telemetry.disk.pct ?? 0}%` }} />
-                  </div>
-                </>
-              )}
-
-              {/* Motherboard & Uptime */}
-              <div className="stat" style={{ marginTop: 10, opacity: 0.75, fontSize: 12 }}>
-                <span>Board: {telemetry.motherboard || "Unknown"}</span>
-                <span>Uptime: {formatUptime(telemetry.uptimeSec)}</span>
-              </div>
-            </div>
+            <SystemCore telemetry={telemetry} />
           </section>
         )}
       </main>
