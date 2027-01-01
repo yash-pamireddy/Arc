@@ -2,16 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabase";
 import "./App.css";
 
+const OP = { HEARTBEAT: 1, IDENTIFY: 2, DISPATCH: 3 };
+
 export default function App() {
   const [deviceId, setDeviceId] = useState(() => localStorage.getItem("arc_host_code") || "");
   const [codeInput, setCodeInput] = useState("");
   const [online, setOnline] = useState(false);
-  const [tab, setTab] = useState("home");
+  const [channelView, setChannelView] = useState("apps");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const [telemetry, setTelemetry] = useState({
-    time: "--:--",
-    date: "Connecting…",
+  const [host, setHost] = useState({
     hostname: "Arc Host",
+    time: "--:--",
     cpuPct: 0,
     ramPct: 0,
     ramUsedGB: 0,
@@ -19,70 +21,96 @@ export default function App() {
     gpu: { name: "GPU", util: 0, temp: 0 },
   });
 
-  // .arc Apps state
-  const [arcApps, setArcApps] = useState([]);
+  const [apps, setApps] = useState([]);
   const [activeApp, setActiveApp] = useState(null);
 
-  // Native Calculator state (math runs in calc_native.exe on host)
+  // Calculator state (execution happens on host via APP_EXEC -> calc_native.exe)
   const [calcDisplay, setCalcDisplay] = useState("0");
   const [calcA, setCalcA] = useState(null);
   const [calcOp, setCalcOp] = useState(null);
   const [calcWaiting, setCalcWaiting] = useState(false);
-  const [calcEngineNote, setCalcEngineNote] = useState("Ready (calc_native.exe on host)");
+  const [calcNote, setCalcNote] = useState("Gateway ready • calc_native.exe");
 
-  // Shell & Files state
-  const [cmd, setCmd] = useState("");
-  const [termOut, setTermOut] = useState("Arc OS Shell");
+  // Files & Shell
   const [path, setPath] = useState("/");
   const [parentPath, setParentPath] = useState("/");
   const [files, setFiles] = useState([]);
+  const [cmd, setCmd] = useState("");
+  const [shellOut, setShellOut] = useState("Arc Gateway Shell ready.");
 
-  const channelRef = useRef(null);
+  const gwRef = useRef(null);
+
+  const dispatch = (op, t, d = {}) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    gwRef.current?.send({
+      type: "broadcast",
+      event: "gw",
+      payload: { op, t, d, id, ts: Date.now() },
+    });
+    return id;
+  };
 
   useEffect(() => {
     if (!deviceId) return;
     setOnline(false);
 
-    const channel = supabase.channel(`arc-dev-${deviceId.toLowerCase()}`, {
+    const ch = supabase.channel(`arc-gw-${deviceId.toLowerCase()}`, {
       config: { private: false, broadcast: { self: false } },
     });
 
-    channel.on("broadcast", { event: "res" }, ({ payload }) => {
+    ch.on("broadcast", { event: "gw" }, ({ payload }) => {
       if (!payload) return;
-      if (payload.type === "telemetry") {
+      const { op, t, d } = payload;
+
+      if (op === OP.HEARTBEAT && t === "HEARTBEAT_ACK" && d) {
         setOnline(true);
-        setTelemetry((prev) => ({ ...prev, ...payload }));
+        setHost((prev) => ({ ...prev, ...d }));
+        return;
       }
-      if (payload.type === "arc_apps_list") setArcApps(payload.apps || []);
-      if (payload.type === "arc_native_result") {
-        setCalcDisplay(payload.output);
-        setCalcA(payload.output.startsWith("ERROR") ? null : payload.output);
-        setCalcOp(null);
-        setCalcWaiting(true);
-        setCalcEngineNote("Computed by host calc_native.exe");
-      }
-      if (payload.type === "term_result") setTermOut(payload.output);
-      if (payload.type === "files_result") {
-        setPath(payload.path);
-        setParentPath(payload.parent);
-        setFiles(payload.items || []);
+
+      if (op !== OP.DISPATCH) return;
+
+      switch (t) {
+        case "READY":
+          setOnline(true);
+          if (d?.hostname) setHost((prev) => ({ ...prev, hostname: d.hostname }));
+          if (Array.isArray(d?.apps)) setApps(d.apps);
+          break;
+        case "APPS_STATE":
+          setApps(d?.apps || []);
+          break;
+        case "APP_RESULT":
+          setCalcDisplay(d?.output ?? "0");
+          setCalcA(String(d?.output || "").startsWith("ERROR") ? null : d?.output);
+          setCalcOp(null);
+          setCalcWaiting(true);
+          setCalcNote(d?.ok ? "Computed via host binary" : "Host execution error");
+          break;
+        case "FILES_STATE":
+          setPath(d?.path || "/");
+          setParentPath(d?.parent || "/");
+          setFiles(d?.items || []);
+          break;
+        case "SHELL_OUTPUT":
+          setShellOut(d?.output || "(no output)");
+          break;
+        default:
+          break;
       }
     });
 
-    channel.subscribe((status) => {
+    ch.subscribe((status) => {
       if (status === "SUBSCRIBED") {
-        channelRef.current = channel;
-        channel.send({ type: "broadcast", event: "cmd", payload: { type: "list_arc_apps" } });
+        gwRef.current = ch;
+        dispatch(OP.IDENTIFY, "HELLO", { client: "arc-os" });
       }
     });
 
     return () => {
-      channelRef.current = null;
-      supabase.removeChannel(channel);
+      gwRef.current = null;
+      supabase.removeChannel(ch);
     };
   }, [deviceId]);
-
-  const send = (payload) => channelRef.current?.send({ type: "broadcast", event: "cmd", payload });
 
   const connectHost = (e) => {
     e.preventDefault();
@@ -90,7 +118,6 @@ export default function App() {
     if (!clean) return;
     localStorage.setItem("arc_host_code", clean);
     setDeviceId(clean);
-    setTab("home");
   };
 
   const disconnect = () => {
@@ -100,7 +127,13 @@ export default function App() {
     setActiveApp(null);
   };
 
-  // Calculator input handlers
+  const openChannel = (view) => {
+    setChannelView(view);
+    setSidebarOpen(false);
+    if (view === "apps") dispatch(OP.DISPATCH, "APPS_LIST");
+    if (view === "files") dispatch(OP.DISPATCH, "FILES_LIST", { path: "/" });
+  };
+
   const pressDigit = (d) => {
     if (calcWaiting || calcDisplay === "0" || calcDisplay.startsWith("ERROR")) {
       setCalcDisplay(d);
@@ -109,294 +142,227 @@ export default function App() {
       setCalcDisplay(calcDisplay + d);
     }
   };
-
   const pressOp = (op) => {
     setCalcA(calcDisplay);
     setCalcOp(op);
     setCalcWaiting(true);
   };
-
   const pressEquals = () => {
     if (calcA === null || !calcOp) return;
-    setCalcEngineNote("Sending to calc_native.exe…");
-    send({
-      type: "exec_arc_native",
+    setCalcNote("Dispatching APP_EXEC…");
+    dispatch(OP.DISPATCH, "APP_EXEC", {
       binary: activeApp?.binary || "calc_native.exe",
       args: [calcA, calcOp, calcDisplay],
-      requestId: Date.now(),
     });
   };
-
   const pressClear = () => {
     setCalcDisplay("0");
     setCalcA(null);
     setCalcOp(null);
     setCalcWaiting(false);
-    setCalcEngineNote("Ready (calc_native.exe on host)");
+    setCalcNote("Gateway ready • calc_native.exe");
   };
 
-  // BOOT / PAIRING SCREEN
   if (!deviceId) {
     return (
-      <div className="arc-shell center-screen">
-        <form className="auth-card" onSubmit={connectHost}>
-          <div className="auth-brand">
-            <img src="/arc.svg" alt="Arc" width="44" height="44" />
-            <h1>Arc OS</h1>
-            <p className="sub">Enter your Laptop / PC Device Code</p>
-          </div>
+      <div className="discord-auth">
+        <form className="discord-auth-card" onSubmit={connectHost}>
+          <div className="auth-logo">A</div>
+          <h1>Connect to Arc Gateway</h1>
+          <p>Enter your host PC's Device Code to open a Gateway session.</p>
+          <label>DEVICE CODE</label>
           <input
             value={codeInput}
             onChange={(e) => setCodeInput(e.target.value)}
             placeholder="ARC-XXXX-XXXX"
             required
           />
-          <button type="submit" className="primary full-btn">
-            Connect to Host &rarr;
-          </button>
+          <button type="submit" className="blurple-btn">Connect</button>
         </form>
       </div>
     );
   }
 
   return (
-    <div className="arc-shell">
-      <header className="status-bar">
-        <span className="brand-pill">
-          <img src="/arc.svg" alt="Arc" width="16" height="16" />
-          {telemetry.time.slice(0, 5)} • {telemetry.hostname}
-        </span>
-        <div className="status-actions">
-          <span className={`pill ${online ? "live" : ""}`}>
-            {online ? `CPU ${telemetry.cpuPct}%` : "OFFLINE"}
-          </span>
-          <button className="mini-btn" onClick={disconnect}>
-            Switch PC
+    <div className="discord-app">
+      <aside className="server-rail">
+        <button className="server-icon active" title={host.hostname}>
+          A<span className={`server-dot ${online ? "on" : "off"}`} />
+        </button>
+        <div className="rail-divider" />
+        <button className="server-icon add" title="Switch Host" onClick={disconnect}>⇄</button>
+      </aside>
+
+      <aside className={`channel-sidebar ${sidebarOpen ? "open" : ""}`}>
+        <div className="sidebar-header">
+          <span className="server-name">{host.hostname}</span>
+          <span className="server-code">{deviceId}</span>
+        </div>
+
+        <div className="channel-list">
+          <div className="channel-cat">WORKSPACE</div>
+          <button className={`channel-item ${channelView === "apps" ? "active" : ""}`} onClick={() => openChannel("apps")}>
+            <span className="hash">#</span> apps
+          </button>
+          <button className={`channel-item ${channelView === "calc" ? "active" : ""}`} onClick={() => openChannel("calc")}>
+            <span className="hash">#</span> calculator
+          </button>
+          <button className={`channel-item ${channelView === "files" ? "active" : ""}`} onClick={() => openChannel("files")}>
+            <span className="hash">#</span> files
+          </button>
+
+          <div className="channel-cat">HOST</div>
+          <button className={`channel-item ${channelView === "shell" ? "active" : ""}`} onClick={() => openChannel("shell")}>
+            <span className="hash">&gt;_</span> shell
+          </button>
+          <button className={`channel-item ${channelView === "system" ? "active" : ""}`} onClick={() => openChannel("system")}>
+            <span className="hash">⚡</span> system
           </button>
         </div>
-      </header>
 
-      <main className="viewport">
-        {tab === "home" && (
-          <section className="screen">
-            <div className="hero">
-              <div className="clock">{telemetry.time.slice(0, 5)}</div>
-              <div className="sub">
-                {telemetry.date} • {deviceId}
-              </div>
-            </div>
+        <div className="user-bar">
+          <div className="user-avatar">
+            PC<span className={`status-badge ${online ? "on" : "off"}`} />
+          </div>
+          <div className="user-meta">
+            <div className="user-name">{online ? "Gateway Live" : "Reconnecting"}</div>
+            <div className="user-sub">CPU {host.cpuPct}% • RAM {host.ramPct}%</div>
+          </div>
+          <button className="icon-btn" onClick={disconnect} title="Disconnect">✕</button>
+        </div>
+      </aside>
 
-            <div className="app-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-              <button
-                className="app-icon"
-                onClick={() => {
-                  setTab("apps");
-                  send({ type: "list_arc_apps" });
-                }}
-              >
-                <span>📦</span>Apps
-              </button>
-              <button className="app-icon shell" onClick={() => setTab("shell")}>
-                <span>&gt;_</span>Shell
-              </button>
-              <button
-                className="app-icon files"
-                onClick={() => {
-                  setTab("files");
-                  send({ type: "list_files", path: "/" });
-                }}
-              >
-                <span>📁</span>Files
-              </button>
-            </div>
-          </section>
-        )}
+      <main className="main-stage">
+        <header className="stage-header">
+          <button className="mobile-menu-btn" onClick={() => setSidebarOpen((v) => !v)}>☰</button>
+          <span className="header-hash">#</span>
+          <h2>{channelView}</h2>
+          <span className={`stage-pill ${online ? "on" : "off"}`}>{online ? "ONLINE" : "OFFLINE"}</span>
+        </header>
 
-        {tab === "apps" && (
-          <section className="screen">
-            <div className="app-head">
-              <h2>.arc Apps</h2>
-              <button onClick={() => setTab("home")}>Home</button>
-            </div>
-            <div className="card list">
-              {arcApps.length === 0 ? (
-                <div className="muted">No .arc apps in C:\Arc\Arc-Server\root\apps</div>
+        <div className="stage-body">
+          {channelView === "apps" && (
+            <div className="feed">
+              {apps.length === 0 ? (
+                <div className="empty-msg">No .arc apps registered on host.</div>
               ) : (
-                arcApps.map((app) => (
-                  <div
-                    key={app.file}
-                    className="file-item"
-                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
-                  >
-                    <span>
-                      {app.icon} {app.name} <small className="sub">({app.binary})</small>
-                    </span>
+                apps.map((app) => (
+                  <div key={app.file} className="app-msg-card">
+                    <div className="app-msg-icon">{app.icon}</div>
+                    <div className="app-msg-info">
+                      <div className="app-msg-title">{app.name} <span className="tag">NATIVE</span></div>
+                      <div className="app-msg-desc">{app.description}</div>
+                    </div>
                     <button
-                      className="primary"
+                      className="blurple-btn sm"
                       onClick={() => {
                         setActiveApp(app);
                         pressClear();
-                        setTab("native_calc");
+                        setChannelView("calc");
                       }}
                     >
-                      Open
+                      Launch
                     </button>
                   </div>
                 ))
               )}
             </div>
-          </section>
-        )}
+          )}
 
-        {tab === "native_calc" && (
-          <section className="screen">
-            <div className="app-head">
-              <h2>{activeApp?.icon || "🧮"} {activeApp?.name || "Calculator"}</h2>
-              <button onClick={() => setTab("apps")}>Back</button>
-            </div>
-
-            <div className="card" style={{ maxWidth: 320, margin: "0 auto", width: "100%" }}>
-              <div
-                style={{
-                  background: "#0f172a",
-                  color: "#f8fafc",
-                  padding: "16px 14px",
-                  borderRadius: 12,
-                  fontSize: 32,
-                  textAlign: "right",
-                  fontFamily: "monospace",
-                  marginBottom: 6,
-                  overflowX: "auto",
-                }}
-              >
-                {calcDisplay}
-              </div>
-              <div className="sub" style={{ textAlign: "right", marginBottom: 12, fontSize: 11 }}>
-                {calcEngineNote}
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-                {["7", "8", "9", "/"].map((k) => (
-                  <button
-                    key={k}
-                    className={k === "/" ? "primary" : "ctrl-btn"}
-                    onClick={() => (k === "/" ? pressOp(k) : pressDigit(k))}
-                  >
-                    {k}
-                  </button>
-                ))}
-                {["4", "5", "6", "*"].map((k) => (
-                  <button
-                    key={k}
-                    className={k === "*" ? "primary" : "ctrl-btn"}
-                    onClick={() => (k === "*" ? pressOp(k) : pressDigit(k))}
-                  >
-                    {k}
-                  </button>
-                ))}
-                {["1", "2", "3", "-"].map((k) => (
-                  <button
-                    key={k}
-                    className={k === "-" ? "primary" : "ctrl-btn"}
-                    onClick={() => (k === "-" ? pressOp(k) : pressDigit(k))}
-                  >
-                    {k}
-                  </button>
-                ))}
-                <button className="ctrl-btn" onClick={pressClear}>C</button>
-                <button className="ctrl-btn" onClick={() => pressDigit("0")}>0</button>
-                <button className="primary" onClick={pressEquals}>=</button>
-                <button className="primary" onClick={() => pressOp("+")}>+</button>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {tab === "shell" && (
-          <section className="screen">
-            <div className="app-head">
-              <h2>Shell</h2>
-              <button onClick={() => setTab("home")}>Home</button>
-            </div>
-            <div className="row">
-              <input
-                value={cmd}
-                onChange={(e) => setCmd(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && cmd.trim()) {
-                    send({ type: "term_exec", cmd });
-                    setCmd("");
-                  }
-                }}
-                placeholder="dir, whoami, etc."
-              />
-              <button
-                className="primary"
-                onClick={() => {
-                  if (cmd.trim()) {
-                    send({ type: "term_exec", cmd });
-                    setCmd("");
-                  }
-                }}
-              >
-                Run
-              </button>
-            </div>
-            <pre className="terminal">{termOut}</pre>
-          </section>
-        )}
-
-        {tab === "files" && (
-          <section className="screen">
-            <div className="app-head">
-              <h2>Files</h2>
-              <button onClick={() => setTab("home")}>Home</button>
-            </div>
-            <div className="row">
-              <button className="primary" onClick={() => send({ type: "list_files", path: parentPath })}>
-                ⬅ Up
-              </button>
-              <input readOnly value={path} />
-            </div>
-            <div className="card list">
-              {files.map((f) => (
-                <div
-                  key={f.name}
-                  className="file-item"
-                  onClick={() =>
-                    f.isDir && send({ type: "list_files", path: path === "/" ? `/${f.name}` : `${path}/${f.name}` })
-                  }
-                >
-                  {f.isDir ? "📁" : "📄"} {f.name}
+          {channelView === "calc" && (
+            <div className="calc-wrap">
+              <div className="calc-card">
+                <div className="calc-screen">{calcDisplay}</div>
+                <div className="calc-note">{calcNote}</div>
+                <div className="calc-grid">
+                  {["7", "8", "9", "/"].map((k) => (
+                    <button key={k} className={k === "/" ? "op" : ""} onClick={() => (k === "/" ? pressOp(k) : pressDigit(k))}>{k}</button>
+                  ))}
+                  {["4", "5", "6", "*"].map((k) => (
+                    <button key={k} className={k === "*" ? "op" : ""} onClick={() => (k === "*" ? pressOp(k) : pressDigit(k))}>{k}</button>
+                  ))}
+                  {["1", "2", "3", "-"].map((k) => (
+                    <button key={k} className={k === "-" ? "op" : ""} onClick={() => (k === "-" ? pressOp(k) : pressDigit(k))}>{k}</button>
+                  ))}
+                  <button className="danger" onClick={pressClear}>C</button>
+                  <button onClick={() => pressDigit("0")}>0</button>
+                  <button className="eq" onClick={pressEquals}>=</button>
+                  <button className="op" onClick={() => pressOp("+")}>+</button>
                 </div>
-              ))}
+              </div>
             </div>
-          </section>
-        )}
-      </main>
+          )}
 
-      <nav className="dock">
-        <button className={tab === "home" ? "active" : ""} onClick={() => setTab("home")}>⌂</button>
-        <button
-          className={tab === "apps" || tab === "native_calc" ? "active" : ""}
-          onClick={() => {
-            setTab("apps");
-            send({ type: "list_arc_apps" });
-          }}
-        >
-          📦
-        </button>
-        <button className={tab === "shell" ? "active" : ""} onClick={() => setTab("shell")}>&gt;_</button>
-        <button
-          className={tab === "files" ? "active" : ""}
-          onClick={() => {
-            setTab("files");
-            send({ type: "list_files", path: "/" });
-          }}
-        >
-          📁
-        </button>
-      </nav>
+          {channelView === "files" && (
+            <div className="feed">
+              <div className="path-bar">
+                <button className="ghost-btn" onClick={() => dispatch(OP.DISPATCH, "FILES_LIST", { path: parentPath })}>⬆ Up</button>
+                <span className="path-text">{path}</span>
+              </div>
+              {files.length === 0 ? (
+                <div className="empty-msg">Your /files folder is empty.</div>
+              ) : (
+                files.map((f) => (
+                  <div
+                    key={f.name}
+                    className="file-row"
+                    onClick={() => f.isDir && dispatch(OP.DISPATCH, "FILES_LIST", { path: path === "/" ? `/${f.name}` : `${path}/${f.name}` })}
+                  >
+                    <span>{f.isDir ? "📁" : "📄"}</span> {f.name}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {channelView === "shell" && (
+            <div className="shell-wrap">
+              <pre className="shell-out">{shellOut}</pre>
+              <div className="shell-input">
+                <input
+                  value={cmd}
+                  onChange={(e) => setCmd(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && cmd.trim()) {
+                      dispatch(OP.DISPATCH, "SHELL_EXEC", { cmd });
+                      setCmd("");
+                    }
+                  }}
+                  placeholder="Dispatch command to #shell"
+                />
+                <button
+                  className="blurple-btn sm"
+                  onClick={() => {
+                    if (cmd.trim()) {
+                      dispatch(OP.DISPATCH, "SHELL_EXEC", { cmd });
+                      setCmd("");
+                    }
+                  }}
+                >
+                  Run
+                </button>
+              </div>
+            </div>
+          )}
+
+          {channelView === "system" && (
+            <div className="feed">
+              <div className="stat-card">
+                <div className="stat-head"><span>CPU</span><strong>{host.cpuPct}%</strong></div>
+                <div className="bar"><div className="fill" style={{ width: `${host.cpuPct}%` }} /></div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-head"><span>RAM</span><strong>{host.ramUsedGB} / {host.ramTotalGB} GB ({host.ramPct}%)</strong></div>
+                <div className="bar"><div className="fill" style={{ width: `${host.ramPct}%` }} /></div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-head"><span>{host.gpu?.name || "GPU"}</span><strong>{host.gpu?.util ?? 0}% • {host.gpu?.temp ?? 0}°C</strong></div>
+                <div className="bar"><div className="fill" style={{ width: `${host.gpu?.util ?? 0}%` }} /></div>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
     </div>
   );
 }
