@@ -1,10 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { supabase, ROOM_CODE } from "./supabase";
+import { supabase } from "./supabase";
 import "./App.css";
-
-function generateRoomCode() {
-  return "arc-" + Math.random().toString(36).slice(2, 8);
-}
 
 export default function App() {
   // Auth state
@@ -15,11 +11,16 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
 
-  // Room state (saved on device so you don't re-enter every time)
-  const [activeRoom, setActiveRoom] = useState(
-    () => localStorage.getItem("arc_room") || ""
+  // Rooms & Device Linking state
+  const [rooms, setRooms] = useState([]);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [activeRoom, setActiveRoom] = useState(null);
+  const [activeDeviceId, setActiveDeviceId] = useState(
+    () => localStorage.getItem("arc_device_id") || ""
   );
-  const [roomInput, setRoomInput] = useState(ROOM_CODE || "arc-karl-42");
+  const [linkDeviceInput, setLinkDeviceInput] = useState("");
+  const [linkLabelInput, setLinkLabelInput] = useState("Karl");
+  const [roomError, setRoomError] = useState("");
 
   // OS state
   const [tab, setTab] = useState("home");
@@ -28,6 +29,7 @@ export default function App() {
     time: "--:--",
     date: "Connecting to Arc Host…",
     hostname: "Arc",
+    deviceId: "",
     ramPct: 0,
     gpu: { name: "Detecting GPU…", util: 0, memUsed: 0, memTotal: 1, temp: 0 },
   });
@@ -59,12 +61,32 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // 2. Connect to the active room only after login + room selection
+  // 2. Load user's rooms & linked devices
+  const loadRooms = async () => {
+    setRoomError("");
+    const { data, error } = await supabase
+      .from("rooms")
+      .select("id, room_code, name, room_devices(id, device_id, label)")
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      setRoomError(error.message);
+    } else if (data) {
+      setRooms(data);
+    }
+  };
+
   useEffect(() => {
-    if (!session || !activeRoom) return;
+    if (session) loadRooms();
+  }, [session]);
+
+  // 3. Connect to the active Device ID's Realtime channel
+  useEffect(() => {
+    if (!session || !activeDeviceId) return;
 
     setOnline(false);
-    const channel = supabase.channel(activeRoom, {
+    const channelName = `arc-dev-${activeDeviceId.toLowerCase()}`;
+    const channel = supabase.channel(channelName, {
       config: { private: false, broadcast: { self: false } },
     });
 
@@ -92,7 +114,7 @@ export default function App() {
       channelRef.current = null;
       supabase.removeChannel(channel);
     };
-  }, [session, activeRoom]);
+  }, [session, activeDeviceId]);
 
   // Auth handlers
   const handleAuth = async (e) => {
@@ -107,31 +129,69 @@ export default function App() {
     if (error) {
       setAuthError(error.message);
     } else if (authMode === "signup") {
-      setAuthError("Account created. Check your email if confirmation is enabled.");
+      setAuthError("Account created. Check your email to confirm your account.");
     }
   };
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
-    setActiveRoom("");
-    localStorage.removeItem("arc_room");
+    setActiveDeviceId("");
+    setActiveRoom(null);
+    setRooms([]);
+    localStorage.removeItem("arc_device_id");
   };
 
-  // Room handlers
-  const enterRoom = (code) => {
-    const clean = code.trim().toLowerCase();
-    if (!clean) return;
-    localStorage.setItem("arc_room", clean);
-    setActiveRoom(clean);
+  // Room & Device handlers
+  const createRoom = async () => {
+    setRoomError("");
+    const code = "room-" + Math.random().toString(36).slice(2, 8);
+    const name = newRoomName.trim() || "My Workspace";
+
+    const { data, error } = await supabase
+      .from("rooms")
+      .insert({ room_code: code, name, owner_id: session.user.id })
+      .select("id, room_code, name, room_devices(id, device_id, label)")
+      .single();
+
+    if (error) {
+      setRoomError(error.message);
+      return;
+    }
+    setRooms((prev) => [data, ...prev]);
+    setNewRoomName("");
+  };
+
+  const linkDeviceToRoom = async (room) => {
+    setRoomError("");
+    const cleanId = linkDeviceInput.trim().toUpperCase();
+    if (!cleanId) return;
+
+    const { error } = await supabase.from("room_devices").insert({
+      room_id: room.id,
+      device_id: cleanId,
+      label: linkLabelInput.trim() || "Host PC",
+    });
+
+    if (error) {
+      setRoomError(error.message);
+      return;
+    }
+    setLinkDeviceInput("");
+    await loadRooms();
+    localStorage.setItem("arc_device_id", cleanId);
+    setActiveDeviceId(cleanId);
+    setActiveRoom(room);
     setTab("home");
   };
 
-  const leaveRoom = () => {
-    setActiveRoom("");
+  const leaveDevice = () => {
+    setActiveDeviceId("");
+    setActiveRoom(null);
     setOnline(false);
-    localStorage.removeItem("arc_room");
+    localStorage.removeItem("arc_device_id");
   };
 
+  // OS command helpers
   const send = (payload) => {
     channelRef.current?.send({ type: "broadcast", event: "cmd", payload });
   };
@@ -210,38 +270,89 @@ export default function App() {
     );
   }
 
-  // SCREEN 2: Create or Join Room
-  if (!activeRoom) {
+  // SCREEN 2: Rooms & Link Device ID
+  if (!activeDeviceId) {
     return (
       <div className="arc-shell center-screen">
-        <div className="auth-card">
+        <div className="auth-card" style={{ maxWidth: 440 }}>
           <div className="auth-brand">
             <img src="/arc.svg" alt="Arc" width="36" height="36" />
-            <h1>Select Room</h1>
-            <p className="sub">Signed in as {session.user.email}</p>
+            <h1>Your Rooms</h1>
+            <p className="sub">Create a room and link your laptop's Device ID</p>
           </div>
 
           <div className="row">
             <input
-              value={roomInput}
-              onChange={(e) => setRoomInput(e.target.value)}
-              placeholder="e.g. arc-karl-42"
+              value={newRoomName}
+              onChange={(e) => setNewRoomName(e.target.value)}
+              placeholder="Room name (e.g. Home Setup)"
             />
-            <button className="primary" onClick={() => enterRoom(roomInput)}>
-              Join
+            <button className="primary" onClick={createRoom}>
+              + Create
             </button>
           </div>
 
-          <button
-            type="button"
-            className="ctrl-btn full-btn"
-            onClick={() => enterRoom(generateRoomCode())}
+          {roomError && <div className="auth-error">{roomError}</div>}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              maxHeight: 300,
+              overflowY: "auto",
+            }}
           >
-            + Create New Room
-          </button>
+            {rooms.length === 0 ? (
+              <div className="muted" style={{ textAlign: "center" }}>
+                No rooms yet. Create one above.
+              </div>
+            ) : (
+              rooms.map((r) => (
+                <div key={r.id} className="card" style={{ padding: 12 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
+                    {r.name} <span className="sub">({r.room_code})</span>
+                  </div>
+
+                  {(r.room_devices || []).map((d) => (
+                    <button
+                      key={d.id}
+                      className="ctrl-btn full-btn"
+                      style={{ marginBottom: 6, padding: 10, textAlign: "left" }}
+                      onClick={() => {
+                        localStorage.setItem("arc_device_id", d.device_id);
+                        setActiveDeviceId(d.device_id);
+                        setActiveRoom(r);
+                        setTab("home");
+                      }}
+                    >
+                      💻 {d.label} — <span className="sub">{d.device_id}</span>
+                    </button>
+                  ))}
+
+                  <div className="row" style={{ marginTop: 6 }}>
+                    <input
+                      value={linkDeviceInput}
+                      onChange={(e) => setLinkDeviceInput(e.target.value)}
+                      placeholder="ARC-XXXX-XXXX"
+                    />
+                    <input
+                      value={linkLabelInput}
+                      onChange={(e) => setLinkLabelInput(e.target.value)}
+                      placeholder="Label"
+                      style={{ maxWidth: 96 }}
+                    />
+                    <button className="primary" onClick={() => linkDeviceToRoom(r)}>
+                      Link
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
 
           <button type="button" className="link-btn" onClick={handleLogout}>
-            Sign Out
+            Sign Out ({session.user.email})
           </button>
         </div>
       </div>
@@ -260,7 +371,7 @@ export default function App() {
           <span className={`pill ${online ? "live" : ""}`}>
             {online ? `RAM ${telemetry.ramPct}%` : "WAITING"}
           </span>
-          <button className="mini-btn" onClick={leaveRoom}>
+          <button className="mini-btn" onClick={leaveDevice}>
             Rooms
           </button>
         </div>
@@ -271,7 +382,10 @@ export default function App() {
           <section className="screen">
             <div className="hero">
               <div className="clock">{telemetry.time.slice(0, 5)}</div>
-              <div className="sub">{telemetry.date}</div>
+              <div className="sub">
+                {telemetry.date}
+                {activeRoom ? ` • ${activeRoom.name}` : ""}
+              </div>
             </div>
 
             <div className="widget-grid">
@@ -286,7 +400,7 @@ export default function App() {
               <div className="widget" onClick={() => setTab("gpu")}>
                 <span className="w-label">HOST RAM</span>
                 <span className="w-val">{telemetry.ramPct}%</span>
-                <span className="w-sub">Room: {activeRoom}</span>
+                <span className="w-sub">{activeDeviceId}</span>
                 <div className="bar">
                   <div className="fill" style={{ width: `${telemetry.ramPct}%` }} />
                 </div>

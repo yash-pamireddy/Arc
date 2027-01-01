@@ -1,85 +1,88 @@
-import { createClient } from "@supabase/supabase-js";
-import os from "os";
 import fs from "fs";
 import path from "path";
+import os from "os";
+import crypto from "crypto";
 import { exec } from "child_process";
-import { mouse, keyboard, Button } from "@nut-tree-fork/nut-js";
+import { createClient } from "@supabase/supabase-js";
+import "dotenv/config";
 
-// --- SUPABASE CONFIG ---
-const SUPABASE_URL = process.env.SUPABASE_URL || "https://scbfdpimfwocuydlphxs.supabase.co";
-const SUPABASE_KEY = process.env.SUPABASE_KEY || "sb_publishable_01wDy1i9P4sGrdHeAOJJ2A_EXG1DCSh";
-const ROOM_CODE = process.env.ARC_ROOM || "arc-karl-42";
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 
-// Isolated sandbox inside C:\Arc\Arc-Server\root
-const OS_ROOT = path.resolve("C:\\Arc\\Arc-Server\\root");
-["home", "apps", "files", "tmp"].forEach((d) =>
-  fs.mkdirSync(path.join(OS_ROOT, d), { recursive: true })
-);
-
-mouse.config.autoDelayMs = 0;
-keyboard.config.autoDelayMs = 0;
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
-const channel = supabase.channel(ROOM_CODE, {
-  config: {
-    private: false,
-    broadcast: { self: false, ack: false },
-  },
-});
-
-let telemetryTimer = null;
-
-function toVirtualPath(realPath) {
-  const rel = path.relative(OS_ROOT, realPath).replace(/\\/g, "/");
-  return rel ? "/" + rel : "/";
+if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+  console.error("Missing SUPABASE_URL or SUPABASE_ANON_KEY in .env");
+  process.exit(1);
 }
 
-function toRealPath(virtualPath) {
-  const clean = String(virtualPath || "/").replace(/^\/+/, "");
-  const resolved = path.resolve(OS_ROOT, clean);
-  const rel = path.relative(OS_ROOT, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    return OS_ROOT;
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// --- 1. One-time persistent Device ID ---
+const ID_FILE = path.join(process.cwd(), "device-id.json");
+
+function getOrCreateDeviceId() {
+  if (fs.existsSync(ID_FILE)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(ID_FILE, "utf8"));
+      if (saved?.deviceId) return saved.deviceId;
+    } catch {
+      // recreate if corrupted
+    }
   }
-  return resolved;
+  const raw = crypto.randomBytes(4).toString("hex").toUpperCase();
+  const deviceId = `ARC-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+  fs.writeFileSync(
+    ID_FILE,
+    JSON.stringify(
+      {
+        deviceId,
+        hostname: os.hostname(),
+        createdAt: new Date().toISOString(),
+      },
+      null,
+      2
+    )
+  );
+  return deviceId;
 }
 
-function listDir(virtualPath) {
-  const realPath = toRealPath(virtualPath);
-  const vPath = toVirtualPath(realPath);
-  const vParent = vPath === "/" ? "/" : path.posix.dirname(vPath);
-  try {
-    const entries = fs.readdirSync(realPath, { withFileTypes: true }).slice(0, 80);
-    return {
-      path: vPath,
-      parent: vParent,
-      items: entries
-        .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
-        .map((e) => ({ name: e.name, isDir: e.isDirectory() })),
-    };
-  } catch (err) {
-    return { path: vPath, parent: vParent, items: [], error: err.message };
-  }
-}
+const DEVICE_ID = getOrCreateDeviceId();
+const CHANNEL_NAME = `arc-dev-${DEVICE_ID.toLowerCase()}`;
+const SANDBOX_ROOT = path.resolve(process.env.ARC_ROOT || os.homedir());
 
+console.log("========================================");
+console.log("  ARC HOST SERVER ONLINE");
+console.log("  Hostname :", os.hostname());
+console.log("  Device ID:", DEVICE_ID);
+console.log("  Channel  :", CHANNEL_NAME);
+console.log("  Link this Device ID inside your Arc app");
+console.log("========================================");
+
+// --- 2. Helpers ---
 function getGpuStats() {
   return new Promise((resolve) => {
     exec(
       "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
-      { timeout: 1500 },
+      { timeout: 3000 },
       (err, stdout) => {
         if (err || !stdout.trim()) {
-          return resolve({ name: "GPU unavailable", util: 0, memUsed: 0, memTotal: 1, temp: 0 });
+          return resolve({
+            name: "No NVIDIA GPU detected",
+            util: 0,
+            memUsed: 0,
+            memTotal: 1,
+            temp: 0,
+          });
         }
         const [name, util, memUsed, memTotal, temp] = stdout
           .trim()
+          .split("\n")[0]
           .split(",")
           .map((s) => s.trim());
         resolve({
           name,
           util: Number(util) || 0,
           memUsed: Number(memUsed) || 0,
-          memTotal: Math.max(Number(memTotal) || 1, 1),
+          memTotal: Number(memTotal) || 1,
           temp: Number(temp) || 0,
         });
       }
@@ -87,93 +90,114 @@ function getGpuStats() {
   });
 }
 
-async function buildTelemetry() {
-  const gpu = await getGpuStats();
+function getTelemetry(gpu) {
+  const now = new Date();
   const totalMem = os.totalmem();
-  const usedMem = totalMem - os.freemem();
+  const freeMem = os.freemem();
+  const ramPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
+
   return {
     type: "telemetry",
-    time: new Date().toLocaleTimeString([], { hour12: false }),
-    date: new Date().toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }),
+    deviceId: DEVICE_ID,
     hostname: os.hostname(),
-    cpuCores: os.cpus().length,
-    ramPct: Math.round((usedMem / totalMem) * 100),
+    time: now.toTimeString().slice(0, 8),
+    date: now.toLocaleDateString("en-GB", {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+    }),
+    ramPct,
     gpu,
   };
 }
 
-function sendRes(payload) {
-  channel.send({ type: "broadcast", event: "res", payload });
+function resolveSafePath(relPath = "/") {
+  const cleaned = relPath.replace(/^\/+/, "");
+  const full = path.resolve(SANDBOX_ROOT, cleaned);
+  if (!full.startsWith(SANDBOX_ROOT)) return SANDBOX_ROOT;
+  return full;
 }
 
-// Handle commands sent from Arc-OS (phone / arc.shadoeye.in)
-channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
-  if (!payload || typeof payload !== "object") return;
+function toVirtualPath(fullPath) {
+  const rel = path.relative(SANDBOX_ROOT, fullPath).replace(/\\/g, "/");
+  return rel ? `/${rel}` : "/";
+}
 
-  try {
-    if (payload.type === "term_exec" && typeof payload.cmd === "string") {
-      const cmd = payload.cmd.trim();
-      const blocked = ["format ", "diskpart", "rmdir /s", "del /f /s", "reg delete"];
-      if (!cmd) return;
-      if (blocked.some((b) => cmd.toLowerCase().includes(b))) {
-        sendRes({ type: "term_result", output: "Blocked: outside Arc OS sandbox." });
-        return;
-      }
-      exec(cmd, { cwd: OS_ROOT, timeout: 5000, maxBuffer: 1024 * 200 }, (err, stdout, stderr) => {
-        sendRes({
-          type: "term_result",
-          output: (stdout || stderr || (err ? err.message : "(no output)")).trim(),
-        });
-      });
-      return;
-    }
-
-    if (payload.type === "list_files") {
-      sendRes({ type: "files_result", ...listDir(payload.path) });
-      return;
-    }
-
-    if (payload.type === "mouse_click") {
-      await mouse.click(payload.button === "right" ? Button.RIGHT : Button.LEFT);
-      return;
-    }
-
-    if (payload.type === "type_text" && typeof payload.value === "string") {
-      await keyboard.type(payload.value);
-    }
-  } catch (err) {
-    console.error("[Arc Server] Command error:", err.message);
-  }
+// --- 3. Supabase Realtime Channel ---
+const channel = supabase.channel(CHANNEL_NAME, {
+  config: { private: false, broadcast: { self: false } },
 });
 
-function startTelemetryLoop() {
-  if (telemetryTimer) clearInterval(telemetryTimer);
-  telemetryTimer = setInterval(async () => {
-    const telemetry = await buildTelemetry();
-    sendRes(telemetry);
-  }, 1000);
-}
+const reply = (payload) =>
+  channel.send({ type: "broadcast", event: "res", payload });
 
-function stopTelemetryLoop() {
-  if (telemetryTimer) {
-    clearInterval(telemetryTimer);
-    telemetryTimer = null;
+channel.on("broadcast", { event: "cmd" }, ({ payload }) => {
+  if (!payload) return;
+
+  // Shell command
+  if (payload.type === "term_exec" && payload.cmd) {
+    exec(payload.cmd, { cwd: SANDBOX_ROOT, timeout: 15000 }, (err, stdout, stderr) => {
+      const output = [stdout, stderr, err ? err.message : ""]
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      reply({ type: "term_result", output: output || "(no output)" });
+    });
   }
-}
+
+  // File browser
+  if (payload.type === "list_files") {
+    const targetFull = resolveSafePath(payload.path || "/");
+    try {
+      const entries = fs.readdirSync(targetFull, { withFileTypes: true });
+      const items = entries
+        .map((e) => ({ name: e.name, isDir: e.isDirectory() }))
+        .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+      const parentFull = path.dirname(targetFull);
+      reply({
+        type: "files_result",
+        path: toVirtualPath(targetFull),
+        parent: parentFull.startsWith(SANDBOX_ROOT) ? toVirtualPath(parentFull) : "/",
+        items,
+      });
+    } catch (e) {
+      reply({
+        type: "files_result",
+        path: toVirtualPath(targetFull),
+        parent: "/",
+        items: [],
+        error: e.message,
+      });
+    }
+  }
+
+  // PC Bridge: Type text (Windows PowerShell SendKeys)
+  if (payload.type === "type_text" && payload.value) {
+    const safe = String(payload.value).replace(/'/g, "''");
+    exec(
+      `powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $ws.SendKeys('${safe}')"`,
+      { timeout: 5000 }
+    );
+  }
+
+  // PC Bridge: Mouse Click (Windows user32 mouse_event)
+  if (payload.type === "mouse_click") {
+    const isRight = payload.button === "right";
+    const down = isRight ? 0x0008 : 0x0002;
+    const up = isRight ? 0x0010 : 0x0004;
+    const ps = `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int flags,int dx,int dy,int cButtons,int info);' -Name U -Namespace W; [W.U]::mouse_event(${down},0,0,0,0); [W.U]::mouse_event(${up},0,0,0,0);`;
+    exec(`powershell -NoProfile -Command "${ps}"`, { timeout: 5000 });
+  }
+});
 
 channel.subscribe((status) => {
-  console.log(`[Arc Server] Supabase status: ${status}`);
+  console.log("Realtime status:", status);
   if (status === "SUBSCRIBED") {
-    console.log(`[Arc Server] Online • Room: ${ROOM_CODE} • Sandbox: ${OS_ROOT}`);
-    startTelemetryLoop();
-  } else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-    stopTelemetryLoop();
+    const push = async () => {
+      const gpu = await getGpuStats();
+      reply(getTelemetry(gpu));
+    };
+    push();
+    setInterval(push, 2000);
   }
-});
-
-process.on("SIGINT", async () => {
-  console.log("\n[Arc Server] Shutting down...");
-  stopTelemetryLoop();
-  await supabase.removeChannel(channel);
-  process.exit(0);
 });
