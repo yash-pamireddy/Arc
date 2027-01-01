@@ -59,13 +59,18 @@ const channel = supabase.channel(CHANNEL_NAME, {
 let telemetryTimer = null;
 let staticHardwareCache = null;
 
-function execAsync(cmd, timeout = 3000) {
+function execAsync(cmd, timeout = 5000) {
   return new Promise((resolve) => {
-    exec(cmd, { timeout, maxBuffer: 1024 * 512 }, (err, stdout) => {
+    exec(cmd, { timeout, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) return resolve("");
       resolve(String(stdout || "").trim());
     });
   });
+}
+
+function runPowerShellEncoded(script, timeout = 6000) {
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return execAsync(`powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`, timeout);
 }
 
 function toVirtualPath(realPath) {
@@ -101,7 +106,7 @@ function listDir(virtualPath) {
   }
 }
 
-// Fetch static hardware names once (CPU, GPUs, Device Model, Motherboard, OS, Storage)
+// Fetch static hardware names once (CPU, ALL GPUs, Device Model, Motherboard, OS)
 async function getStaticHardware() {
   if (staticHardwareCache) return staticHardwareCache;
 
@@ -121,7 +126,14 @@ async function getStaticHardware() {
       $cs = Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model
       $bb = Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer, Product
       $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
-      $gpus = Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM
+      $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name } | ForEach-Object {
+        @{
+          name = $_.Name.Trim()
+          vendor = if ($_.Name -match "NVIDIA|RTX|GTX") { "NVIDIA" } elseif ($_.Name -match "AMD|Radeon") { "AMD" } elseif ($_.Name -match "Intel") { "Intel" } else { "Other" }
+          vramMB = if ($_.AdapterRAM -gt 0) { [math]::Round($_.AdapterRAM / 1MB) } else { 0 }
+          driver = $_.DriverVersion
+        }
+      })
       @{
         cpuName = $cpu.Name
         cpuCores = $cpu.NumberOfCores
@@ -132,11 +144,11 @@ async function getStaticHardware() {
         boardProduct = $bb.Product
         osCaption = $os.Caption
         osVersion = $os.Version
-        gpus = @($gpus | ForEach-Object { @{ name = $_.Name; vramMB = [math]::Round($_.AdapterRAM / 1MB) } })
-      } | ConvertTo-Json -Compress -Depth 3
-    `.replace(/\r?\n/g, " ");
+        gpus = $gpus
+      } | ConvertTo-Json -Compress -Depth 4
+    `;
 
-    const raw = await execAsync(`powershell -NoProfile -Command "${psScript}"`, 5000);
+    const raw = await runPowerShellEncoded(psScript, 7000);
     if (raw) {
       try {
         const info = JSON.parse(raw);
@@ -147,9 +159,9 @@ async function getStaticHardware() {
         motherboard = [info.boardMfg, info.boardProduct].filter(Boolean).join(" ").trim() || motherboard;
         osName = [info.osCaption, info.osVersion].filter(Boolean).join(" ").trim() || osName;
         if (Array.isArray(info.gpus)) {
-          allGpus = info.gpus
-            .filter((g) => g && g.name)
-            .map((g) => ({ name: String(g.name).trim(), vramMB: Number(g.vramMB) || 0 }));
+          allGpus = info.gpus;
+        } else if (info.gpus && info.gpus.name) {
+          allGpus = [info.gpus];
         }
       } catch {
         // keep fallbacks
@@ -172,22 +184,13 @@ async function getStaticHardware() {
   return staticHardwareCache;
 }
 
-// Fast live GPU stats via nvidia-smi
-async function getGpuStats(fallbackGpus = []) {
+// Fast live NVIDIA GPU stats via nvidia-smi
+async function getNvidiaStats() {
   const stdout = await execAsync(
     "nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
     1500
   );
-  if (!stdout) {
-    const fallback = fallbackGpus[0];
-    return {
-      name: fallback?.name || "GPU unavailable",
-      util: 0,
-      memUsed: 0,
-      memTotal: Math.max(fallback?.vramMB || 1, 1),
-      temp: 0,
-    };
-  }
+  if (!stdout) return null;
   const [name, util, memUsed, memTotal, temp] = stdout
     .split("\n")[0]
     .trim()
@@ -195,11 +198,58 @@ async function getGpuStats(fallbackGpus = []) {
     .map((s) => s.trim());
   return {
     name,
+    vendor: "NVIDIA",
+    type: "Dedicated GPU",
     util: Number(util) || 0,
     memUsed: Number(memUsed) || 0,
     memTotal: Math.max(Number(memTotal) || 1, 1),
     temp: Number(temp) || 0,
   };
+}
+
+// Merge ALL GPUs (NVIDIA RTX + AMD Radeon / Intel iGPU) into a single detailed array
+async function getAllGpuStats(staticGpus = []) {
+  const nvidia = await getNvidiaStats();
+  const merged = [];
+
+  for (const g of staticGpus) {
+    const isNvidia = /nvidia|rtx|gtx/i.test(g.name || "");
+    const isAmd = /amd|radeon/i.test(g.name || "");
+    const isIntel = /intel/i.test(g.name || "");
+
+    if (isNvidia && nvidia) {
+      merged.push({
+        name: nvidia.name || g.name,
+        vendor: "NVIDIA",
+        type: "Dedicated GPU",
+        util: nvidia.util,
+        memUsed: nvidia.memUsed,
+        memTotal: nvidia.memTotal,
+        temp: nvidia.temp,
+        driver: g.driver || "",
+      });
+    } else {
+      merged.push({
+        name: g.name,
+        vendor: isAmd ? "AMD" : isIntel ? "Intel" : "Other",
+        type: isAmd || isIntel ? "Integrated GPU" : "GPU",
+        util: null,
+        memUsed: null,
+        memTotal: g.vramMB || 0,
+        temp: null,
+        driver: g.driver || "",
+      });
+    }
+  }
+
+  // If static list missed nvidia-smi GPU, still include it
+  if (nvidia && !merged.some((m) => m.vendor === "NVIDIA")) {
+    merged.unshift({ ...nvidia, driver: "" });
+  }
+
+  // Sort so Dedicated (RTX) is first, Integrated (AMD/Intel) is right below
+  merged.sort((a, b) => (a.type === "Dedicated GPU" ? -1 : b.type === "Dedicated GPU" ? 1 : 0));
+  return merged;
 }
 
 // Fast CPU usage delta calculation
@@ -221,7 +271,7 @@ function getCpuUsagePct() {
   return Math.max(0, Math.min(100, Math.round(((totalDiff - idleDiff) / totalDiff) * 100)));
 }
 
-// Optional disk usage for C: (Windows) or /
+// Optional disk usage for C: (Windows)
 let diskCache = null;
 let diskLastChecked = 0;
 async function getMainDisk() {
@@ -230,9 +280,9 @@ async function getMainDisk() {
   diskLastChecked = now;
 
   if (process.platform === "win32") {
-    const raw = await execAsync(
-      `powershell -NoProfile -Command "$d=Get-PSDrive C; @{used=[math]::Round($d.Used/1GB);free=[math]::Round($d.Free/1GB);total=[math]::Round(($d.Used+$d.Free)/1GB)} | ConvertTo-Json -Compress"`,
-      2500
+    const raw = await runPowerShellEncoded(
+      `$d=Get-PSDrive C; @{used=[math]::Round($d.Used/1GB);free=[math]::Round($d.Free/1GB);total=[math]::Round(($d.Used+$d.Free)/1GB)} | ConvertTo-Json -Compress`,
+      3000
     );
     if (raw) {
       try {
@@ -253,7 +303,15 @@ async function getMainDisk() {
 
 async function buildTelemetry() {
   const hw = await getStaticHardware();
-  const [gpu, disk] = await Promise.all([getGpuStats(hw.allGpus), getMainDisk()]);
+  const [gpus, disk] = await Promise.all([getAllGpuStats(hw.allGpus), getMainDisk()]);
+  const primaryGpu = gpus[0] || {
+    name: "GPU unavailable",
+    vendor: "Unknown",
+    util: 0,
+    memUsed: 0,
+    memTotal: 1,
+    temp: 0,
+  };
   const totalMem = os.totalmem();
   const usedMem = totalMem - os.freemem();
 
@@ -276,8 +334,8 @@ async function buildTelemetry() {
     ramTotalGB: +(totalMem / 1024 ** 3).toFixed(1),
     ramPct: Math.round((usedMem / totalMem) * 100),
     disk,
-    gpus: hw.allGpus,
-    gpu,
+    gpus,
+    gpu: primaryGpu,
   };
 }
 
@@ -290,7 +348,6 @@ channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
   if (!payload || typeof payload !== "object") return;
 
   try {
-    // 1. Sandboxed shell
     if (payload.type === "term_exec" && typeof payload.cmd === "string") {
       const cmd = payload.cmd.trim();
       const blocked = ["format ", "diskpart", "rmdir /s", "del /f /s", "reg delete"];
@@ -308,13 +365,11 @@ channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
       return;
     }
 
-    // 2. List directory
     if (payload.type === "list_files") {
       sendRes({ type: "files_result", ...listDir(payload.path) });
       return;
     }
 
-    // 3. Create folder
     if (payload.type === "create_folder" && typeof payload.name === "string") {
       const folderName = path.basename(payload.name.trim());
       if (!folderName) return;
@@ -324,7 +379,6 @@ channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
       return;
     }
 
-    // 4. Create or overwrite file
     if (payload.type === "write_file" && typeof payload.path === "string") {
       const target = toRealPath(payload.path);
       if (target === OS_ROOT) return;
@@ -339,7 +393,6 @@ channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
       return;
     }
 
-    // 5. Read file
     if (payload.type === "read_file" && typeof payload.path === "string") {
       const target = toRealPath(payload.path);
       if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
@@ -351,7 +404,6 @@ channel.on("broadcast", { event: "cmd" }, async ({ payload }) => {
       return;
     }
 
-    // 6. Delete file or folder inside sandbox
     if (payload.type === "delete_entry" && typeof payload.path === "string") {
       const target = toRealPath(payload.path);
       if (target === OS_ROOT) return;
@@ -391,11 +443,12 @@ channel.subscribe(async (status) => {
     console.log(`  [Arc Server] ONLINE (Sandbox Mode)`);
     console.log(`  Hostname    : ${hw.hostname}`);
     console.log(`  Device      : ${hw.deviceModel}`);
+    console.log(`  Board       : ${hw.motherboard}`);
     console.log(`  CPU         : ${hw.cpuName} (${hw.cpuCores}C/${hw.cpuThreads}T)`);
+    console.log(`  GPUs        : ${hw.allGpus.map((g) => g.name).join(" | ") || "None"}`);
     console.log(`  OS          : ${hw.osName}`);
     console.log(`  Device ID   : ${DEVICE_ID}`);
     console.log(`  Channel     : ${CHANNEL_NAME}`);
-    console.log(`  Sandbox     : ${OS_ROOT}`);
     console.log("========================================");
     startTelemetryLoop();
   } else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
