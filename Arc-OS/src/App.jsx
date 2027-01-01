@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabase";
-import SystemCore from "./SystemCore";
+import SystemCore from "./components/SystemCore";
 import "./App.css";
 
 function getOrCreateLocalDeviceId() {
